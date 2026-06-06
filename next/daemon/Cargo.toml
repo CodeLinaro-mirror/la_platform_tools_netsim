@@ -1,0 +1,47 @@
+# Copyright 2026 The Android Open Source Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "daemon"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bluetooth-actor = { package = "bluetooth", path = "../bluetooth-actor" }
+capture-actor = { path = "../capture-actor" }
+cell-actor = { path = "../cell-actor" }
+clap = { version = "4.1.8", default-features = false, features = [
+  "derive",
+  "error-context",
+  "help",
+  "std",
+  "usage",
+  "env",
+] }
+nfc-actor = { path = "../nfc-actor" }
+
+device-actor = { path = "../device-actor" }
+grpc-server = { path = "../grpc-server" }
+grpcio = { version = "0.13", default-features = false, features = [
+  "protobufv3-codec",
+  "openssl",
+] }
+hci-server = { path = "../hci-server" }
+link-actor = { path = "../link-actor" }
+netsim-common = { path = "../common" }
+netsim-model = { path = "../model" }
+packet-stream = { path = "../packet-stream" }
+rootcanal-server = { path = "../rootcanal-server", optional = true }
+tokio = { version = "1.28.2", features = ["full", "tracing"] }
+tracing = "0.1"
+uwb-actor = { path = "../uwb-actor" }
+websocket-server = { path = "../websocket-server" }
+wifi-actor = { path = "../wifi-actor" }
+
+[dev-dependencies]
+regex = "1"
+tempfile = "3"
+
+[features]
+default = []
+cuttlefish = ["dep:rootcanal-server"]

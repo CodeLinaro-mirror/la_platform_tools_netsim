@@ -1,22 +1,11 @@
 // Copyright 2025 The Android Open Source Project
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS-IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 //! Provides utility functions for working with IEEE 802.11 frames and headers.
 
 use crate::ethernet::MacAddr;
 use crate::ieee80211::{
-    data_subtype, frame_type, management_subtype, FrameControl, MacHeader3Addr,
+    FrameControl, MacHeader3Addr, data_subtype, frame_type, management_subtype,
 };
 use std::fmt::Write;
 
@@ -134,22 +123,14 @@ pub fn get_transmitter_address(header: &MacHeader3Addr) -> MacAddr {
 /// - If ToDS is set, DA is Addr3.
 /// - Otherwise (ToDS is not set), DA is Addr1.
 pub fn get_destination_address(header: &MacHeader3Addr) -> MacAddr {
-    if header.frame_control.to_ds() {
-        header.addr3
-    } else {
-        header.addr1
-    }
+    if header.frame_control.to_ds() { header.addr3 } else { header.addr1 }
 }
 
 /// Gets the Source Address (SA) from a 3-address MAC header.
 /// - If FromDS is set, SA is Addr3.
 /// - Otherwise (FromDS is not set), SA is Addr2.
 pub fn get_source_address(header: &MacHeader3Addr) -> MacAddr {
-    if header.frame_control.from_ds() {
-        header.addr3
-    } else {
-        header.addr2
-    }
+    if header.frame_control.from_ds() { header.addr3 } else { header.addr2 }
 }
 
 /// Gets the BSSID from a 3-address MAC header.

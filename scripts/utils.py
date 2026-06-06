@@ -1,18 +1,8 @@
 #!/usr/bin/env python
-#
 # Copyright 2021 - The Android Open Source Project
+# SPDX-License-Identifier: Apache-2.0
+
 #
-# Licensed under the Apache License, Version 2.0 (the',  help='License');
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an',  help='AS IS' BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 import glob
 import json
 import logging
@@ -53,30 +43,11 @@ TARGET_MAP = {
     "darwin_aarch64": "darwin-aarch64",
 }
 
-AVAILABLE = {
-    "windows_msvc-x86_64": "toolchain-windows_msvc-x86_64.cmake",
-    "linux-x86_64": "toolchain-linux-x86_64.cmake",
-    "darwin-x86_64": "toolchain-darwin-x86_64.cmake",
-    "linux-aarch64": "toolchain-linux-aarch64.cmake",
-    "darwin-aarch64": "toolchain-darwin-aarch64.cmake",
-}
-
-CMAKE = shutil.which(
-    "cmake",
-    path=str(
-        AOSP_ROOT
-        / "prebuilts"
-        / "cmake"
-        / f"{platform.system().lower()}-x86"
-        / "bin"
-    ),
-)
-
 
 def rust_version() -> str:
   """Returns rust version"""
   with open(
-      AOSP_ROOT / "external" / "qemu" / "android" / "build" / "toolchains.json",
+      AOSP_ROOT / "build" / "bazel" / "toolchains" / "tool_versions.json",
       encoding="utf-8",
   ) as f:
     return json.load(f)["rust"]
@@ -121,22 +92,9 @@ def binary_extension(filename):
   return filename
 
 
-def platform_to_cmake_target(target):
-  """Translates platform to cmake target"""
-  return TARGET_MAP[target.replace("-", "_")]
-
-
-def cmake_toolchain(target) -> str:
-  """Returns the path to the cmake toolchain file."""
-  return (
-      AOSP_ROOT
-      / "external"
-      / "qemu"
-      / "android"
-      / "build"
-      / "cmake"
-      / AVAILABLE[TARGET_MAP[target.replace("-", "_")]]
-  )
+def platform_to_target_name(target):
+  """Translates platform to target name"""
+  return TARGET_MAP[target.lower().replace("-", "_")]
 
 
 def is_presubmit(build_id):
@@ -232,7 +190,9 @@ def log_system_info():
   )
 
 
-def run(cmd, env, log_prefix, cwd=AOSP_ROOT, throw_on_failure=True):
+def run(
+    cmd, env, log_prefix, cwd=AOSP_ROOT, throw_on_failure=True, log_output=True
+):
   currentThread().setName(log_prefix)
   cmd_env = os.environ.copy()
   cmd_env.update(env)
@@ -244,19 +204,28 @@ def run(cmd, env, log_prefix, cwd=AOSP_ROOT, throw_on_failure=True):
   logging.info("%s $> %s", cwd, " ".join(cmd))
   # logging.info("=" * 140)
 
+  if log_output:
+    stdout = subprocess.PIPE
+    stderr = subprocess.PIPE
+  else:
+    stdout = subprocess.DEVNULL
+    stderr = subprocess.DEVNULL
+
   proc = subprocess.Popen(
       cmd,
-      stdout=subprocess.PIPE,
-      stderr=subprocess.PIPE,
+      stdout=stdout,
+      stderr=stderr,
       shell=is_windows,  # Make sure windows propagates ENV vars properly.
       cwd=cwd,
       env=cmd_env,
   )
 
-  _log_proc(proc, log_prefix)
+  if log_output:
+    _log_proc(proc, log_prefix)
   proc.wait()
   if proc.returncode != 0 and throw_on_failure:
     raise Exception("Failed to run %s - %s" % (" ".join(cmd), proc.returncode))
+  return proc.returncode
 
 
 def log_to_queue(q, line):
@@ -293,3 +262,170 @@ def _log_proc(proc, log_prefix):
     t.start()
 
   return q
+
+
+def get_bazel_path():
+  """Returns the path to the bazel binary."""
+  os_name = platform.system().lower()
+  system = f"{os_name}-x86_64"
+  bazel_binary = "bazel.exe" if os_name == "windows" else "bazel"
+  return AOSP_ROOT / "prebuilts" / "bazel" / system / bazel_binary
+
+
+def run_gcloud_auth(env):
+  """Authenticates with gcloud for hermetic builds."""
+  # This is required for hermetic builds to access GCS for dependencies.
+  # Check if we already have credentials to avoid browser popup
+  if (
+      run(
+          [
+              "gcloud",
+              "auth",
+              "application-default",
+              "print-access-token",
+          ],
+          env,
+          "gcloud auth check",
+          AOSP_ROOT,
+          throw_on_failure=False,
+          log_output=False,
+      )
+      == 0
+  ):
+    print("Gcloud already authenticated, skipping login")
+  else:
+    run(
+        [
+            "gcloud",
+            "auth",
+            "application-default",
+            "login",
+            "--project=emulator-builds",
+        ],
+        env,
+        "gcloud auth",
+        AOSP_ROOT,
+    )
+  # This is required to access the quota project for GCS dependencies.
+  run(
+      [
+          "gcloud",
+          "auth",
+          "application-default",
+          "set-quota-project",
+          "emulator-builds",
+      ],
+      env,
+      "gcloud auth",
+      AOSP_ROOT,
+  )
+
+
+def get_bazel_startup_options():
+  """Returns the bazel startup options."""
+  startup_options = []
+  tmp_dir = Path(os.environ.get("TMPDIR")) if os.environ.get("TMPDIR") else None
+  if tmp_dir:
+    startup_options += [
+        f"--output_base={tmp_dir / 'output'}",
+        f"--install_base={tmp_dir / 'install'}",
+    ]
+  return startup_options
+
+
+def configure_android_sdk():
+  """Determines and validates the Android SDK path.
+
+  Returns:
+      tuple: (sdk_path, is_prebuilt) where is_prebuilt is True if using
+             in-repo prebuilts, False if using ANDROID_HOME.
+  """
+  # Determine OS directory for prebuilt SDK
+  system = platform.system().lower()
+  os_map = {"darwin": "macosx", "linux": "linux", "windows": "windows"}
+  os_dir = os_map.get(system, system)
+
+  prebuilt_sdk_path = os.path.join(
+      AOSP_ROOT,
+      "prebuilts",
+      "android-emulator-build",
+      "system-images",
+      "android-sdk",
+      os_dir,
+  )
+
+  # Check if prebuilt SDK is available and valid
+  if os.path.isdir(prebuilt_sdk_path):
+    platforms_dir = os.path.join(prebuilt_sdk_path, "platforms")
+    build_tools_dir = os.path.join(prebuilt_sdk_path, "build-tools")
+    if os.path.isdir(platforms_dir) and os.path.isdir(build_tools_dir):
+      logging.info("Using prebuilt Android SDK at %s", prebuilt_sdk_path)
+      return prebuilt_sdk_path, True
+
+  logging.warning(
+      "Prebuilt Android SDK at %s not found or invalid. Falling back to"
+      " ANDROID_HOME.",
+      prebuilt_sdk_path,
+  )
+  # Fallback to environment variable
+  android_home = os.environ.get("ANDROID_HOME")
+  if android_home and os.path.isdir(android_home):
+    platforms_dir = os.path.join(android_home, "platforms")
+    build_tools_dir = os.path.join(android_home, "build-tools")
+    if os.path.isdir(platforms_dir) and os.path.isdir(build_tools_dir):
+      logging.info("Android SDK detected at %s via ANDROID_HOME.", android_home)
+      return android_home, False
+    else:
+      raise Exception(
+          "ANDROID_HOME is set at %s but does not appear to be a valid SDK"
+          " (missing platforms or build-tools)." % android_home
+      )
+  else:
+    raise Exception(
+        "No valid Android SDK found. Tried prebuilts at %s and ANDROID_HOME."
+        % prebuilt_sdk_path
+    )
+
+
+def get_bazel_build_configs(args, env):
+  """Returns the bazel build configurations."""
+  configs = ["release"]
+  if args.buildbot:
+    configs.append("ci")
+  elif args.hermetic:
+    run_gcloud_auth(env)
+    configs.append("hermetic")
+
+  build_configs = [f"--config={c}" for c in configs]
+  if platform.system().lower() == "windows":
+    # Force Static CRT linking to avoid ABI mismatches with the Emulator's prebuilt DLLs.
+    build_configs.append("--features=static_link_msvcrt")
+  if not getattr(args, "enable_repo_cache", False):
+    build_configs.append("--repo_contents_cache=")
+
+  # Configure Android SDK and update environment
+  sdk_path, _ = configure_android_sdk()
+  env["ANDROID_HOME"] = sdk_path
+
+  return build_configs
+
+
+def get_bazel_targets(args):
+  """Returns the bazel targets."""
+  if args.bazel_targets:
+    return args.bazel_targets
+
+  targets = [
+      "@netsim//:all",
+      "@netsim//rust/...",
+      "@netsim//next/...",
+  ]
+
+  system = platform.system()
+  machine = platform.machine()
+
+  if system == "Linux" or (system == "Darwin" and machine == "arm64"):
+    targets.append("@netsim//next/verify/instrumentation/vbs:vbs")
+    targets.append("@netsim//next/verify/examples/03-guest-steps:example3_apk")
+
+  return targets

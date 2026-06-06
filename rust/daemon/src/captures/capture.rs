@@ -1,16 +1,7 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(mismatched_lifetime_syntaxes)]
 
 //! The internal structure of CaptureInfo and CaptureMaps
 //!
@@ -20,8 +11,8 @@
 
 use bytes::Bytes;
 
-use std::collections::btree_map::{Iter, Values};
 use std::collections::BTreeMap;
+use std::collections::btree_map::{Iter, Values};
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
 use std::sync::mpsc::channel;
@@ -30,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::pcap_util::{write_pcap_header, write_pcapng_header, LinkType};
+use super::pcap_util::{LinkType, write_pcap_header, write_pcapng_header};
 use log::{info, warn};
 
 use netsim_proto::{common::ChipKind, model::Capture as ProtoCapture};
@@ -268,8 +259,8 @@ impl Default for Captures {
 /// and ChipRemoved events and updates the collection of CaptureInfo.
 ///
 pub fn spawn_capture_event_subscriber(event_rx: Receiver<Event>, capture: bool) {
-    let _ =
-        thread::Builder::new().name("capture_event_subscriber".to_string()).spawn(move || loop {
+    let _ = thread::Builder::new().name("capture_event_subscriber".to_string()).spawn(move || {
+        loop {
             match event_rx.recv() {
                 Ok(Event::ChipAdded(ChipAdded { chip_id, chip_kind, device_name, .. })) => {
                     let mut capture_info =
@@ -288,5 +279,6 @@ pub fn spawn_capture_event_subscriber(event_rx: Receiver<Event>, capture: bool) 
                 }
                 _ => {}
             }
-        });
+        }
+    });
 }

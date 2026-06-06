@@ -1,16 +1,5 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 use std::{
     collections::{HashMap, HashSet},
@@ -76,12 +65,15 @@ pub fn create_filename_hash_set() -> HashSet<String> {
     let mut valid_files: HashSet<String> = HashSet::new();
     for path_prefix in PATH_PREFIXES {
         let dir_path = ui_path(path_prefix);
-        if let Ok(mut file) = fs::read_dir(dir_path) {
-            while let Some(Ok(entry)) = file.next() {
-                valid_files.insert(entry.path().to_str().unwrap().to_string());
+        match fs::read_dir(dir_path) {
+            Ok(mut file) => {
+                while let Some(Ok(entry)) = file.next() {
+                    valid_files.insert(entry.path().to_str().unwrap().to_string());
+                }
             }
-        } else {
-            warn!("netsim-ui doesn't exist");
+            _ => {
+                warn!("netsim-ui doesn't exist");
+            }
         }
     }
     valid_files
@@ -215,22 +207,25 @@ pub fn handle_connection(
     };
     router.add_route(Uri::from_static(r"/v1/link"), Box::new(handle_link_wrapper.clone()));
 
-    if let Ok(request) = parse_http_request::<&TcpStream>(&mut BufReader::new(&stream)) {
-        let mut response_writer = ServerResponseWriter::new(&mut stream);
-        router.handle_request(&request, &mut response_writer);
-        if let Some(response) = response_writer.get_response() {
-            // Status code of 101 represents switching of protocols from HTTP to Websocket
-            if response.status().as_u16() == 101 {
-                match collect_query(request.uri().query().unwrap_or("")) {
-                    Ok(queries) => run_websocket_transport(stream, queries),
-                    Err(err) => warn!("{err}"),
-                };
+    match parse_http_request::<&TcpStream>(&mut BufReader::new(&stream)) {
+        Ok(request) => {
+            let mut response_writer = ServerResponseWriter::new(&mut stream);
+            router.handle_request(&request, &mut response_writer);
+            if let Some(response) = response_writer.get_response() {
+                // Status code of 101 represents switching of protocols from HTTP to Websocket
+                if response.status().as_u16() == 101 {
+                    match collect_query(request.uri().query().unwrap_or("")) {
+                        Ok(queries) => run_websocket_transport(stream, queries),
+                        Err(err) => warn!("{err}"),
+                    };
+                }
             }
         }
-    } else {
-        let mut response_writer = ServerResponseWriter::new(&mut stream);
-        let body = "404 not found (netsim): parse header failed";
-        response_writer.put_error(404, body);
+        _ => {
+            let mut response_writer = ServerResponseWriter::new(&mut stream);
+            let body = "404 not found (netsim): parse header failed";
+            response_writer.put_error(404, body);
+        }
     };
 }
 

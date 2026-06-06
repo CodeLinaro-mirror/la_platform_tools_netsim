@@ -1,25 +1,14 @@
+//  Copyright 2023 The Android Open Source Project
 //
-//  Copyright 2023 Google, Inc.
-//
-//  Licensed under the Apache License, Version 2.0 (the "License");
-//  you may not use this file except in compliance with the License.
-//  You may obtain a copy of the License at:
-//
-//  http://www.apache.org/licenses/LICENSE-2.0
-//
-//  Unless required by applicable law or agreed to in writing, software
-//  distributed under the License is distributed on an "AS IS" BASIS,
-//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-//  See the License for the specific language governing permissions and
-//  limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 //! # IniFile class
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
-use std::io::prelude::*;
 use std::io::BufReader;
+use std::io::prelude::*;
 use std::path::PathBuf;
 
 use log::error;
@@ -170,13 +159,9 @@ pub fn get_server_address(instance_num: u16) -> Option<String> {
     if let Err(err) = ini_file.read() {
         error!("Error reading ini file: {err:?}");
     }
-    ini_file.get("grpc.port").map(|s: &str| {
-        if s.contains(':') {
-            s.to_string()
-        } else {
-            format!("localhost:{s}")
-        }
-    })
+    ini_file
+        .get("grpc.port")
+        .map(|s: &str| if s.contains(':') { s.to_string() } else { format!("localhost:{s}") })
 }
 
 #[cfg(test)]
@@ -186,8 +171,8 @@ mod tests {
     use std::path::PathBuf;
     use std::{env, time::SystemTime};
 
-    use super::get_ini_filepath;
     use super::IniFile;
+    use super::get_ini_filepath;
 
     use crate::tests::ENV_MUTEX;
 
@@ -399,7 +384,11 @@ mod tests {
         let _locked = ENV_MUTEX.lock();
 
         // Test with TMPDIR variable
-        std::env::set_var("TMPDIR", "/tmpdir");
+        // SAFETY: Test code
+        // Note: set_var and remove_var have always been unsound when called in
+        // a multi-threaded context. They are marked unsafe in edition 2024.
+        // See https://doc.rust-lang.org/edition-guide/rust-2024/newly-unsafe-functions.html#stdenvset_var-remove_var
+        unsafe { std::env::set_var("TMPDIR", "/tmpdir") };
 
         // Test get_netsim_ini_filepath
         assert_eq!(get_ini_filepath(1), PathBuf::from("/tmpdir/netsim.ini"));

@@ -1,0 +1,1224 @@
+// Copyright 2025 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+
+//! Defines structures for representing IEEE 802.11 frames using `zerocopy`.
+//!
+//! This module provides definitions for various 802.11 MAC frame components,
+//! suitable for zero-copy parsing of raw wireless packets.
+//! It focuses on common frame types and their headers.
+
+use core::fmt;
+
+use zerocopy::byteorder::LittleEndian; // IEEE 802.11 fields are typically little-endian
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, U16, Unaligned};
+
+use crate::ethernet::MacAddr;
+pub use crate::ethernet::MacAddr as MacAddress;
+
+/// Represents the 2-byte Frame Control field in an 802.11 header.
+///
+/// The Frame Control field is structured as follows (LSB to MSB for bits within
+/// a byte):
+/// - Protocol Version (2 bits): Bits 0-1
+/// - Type (2 bits): Bits 2-3
+/// - Subtype (4 bits): Bits 4-7
+/// - To DS (1 bit): Bit 8 (or Bit 0 of the second byte)
+/// - From DS (1 bit): Bit 9 (or Bit 1 of the second byte)
+/// - More Fragments (1 bit): Bit 10
+/// - Retry (1 bit): Bit 11
+/// - Power Management (1 bit): Bit 12
+/// - More Data (1 bit): Bit 13
+/// - Protected Frame (1 bit): Bit 14
+/// - Order (1 bit): Bit 15
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Copy, Clone)]
+pub struct FrameControl {
+    /// The raw 2-byte value of the Frame Control field, stored in
+    /// little-endian.
+    pub field: U16<LittleEndian>,
+}
+
+/// Bitmasks for FrameControl fields.
+mod fc_bits {
+    pub const PROTOCOL_VERSION_MASK: u16 = 0b0000_0000_0000_0011;
+    pub const TYPE_MASK: u16 = 0b0000_0000_0000_1100;
+    pub const SUBTYPE_MASK: u16 = 0b0000_0000_1111_0000;
+    pub const TO_DS_MASK: u16 = 0b0000_0001_0000_0000;
+    pub const FROM_DS_MASK: u16 = 0b0000_0010_0000_0000;
+    pub const MORE_FRAGMENTS_MASK: u16 = 0b0000_0100_0000_0000;
+    pub const RETRY_MASK: u16 = 0b0000_1000_0000_0000;
+    pub const POWER_MANAGEMENT_MASK: u16 = 0b0001_0000_0000_0000;
+    pub const MORE_DATA_MASK: u16 = 0b0010_0000_0000_0000;
+    pub const PROTECTED_FRAME_MASK: u16 = 0b0100_0000_0000_0000;
+    pub const ORDER_MASK: u16 = 0b1000_0000_0000_0000;
+}
+impl FrameControl {
+    /// Creates a new FrameControl field.
+    pub const fn new(value: u16) -> Self {
+        Self { field: U16::new(value) }
+    }
+
+    /// Gets the raw u16 value.
+    pub fn get(&self) -> u16 {
+        self.field.get()
+    }
+
+    /// Protocol Version (2 bits). Should typically be 0.
+    pub fn protocol_version(&self) -> u8 {
+        (self.get() & fc_bits::PROTOCOL_VERSION_MASK) as u8
+    }
+
+    /// Frame Type (2 bits). See `FrameType` constants.
+    pub fn frame_type(&self) -> u8 {
+        ((self.get() & fc_bits::TYPE_MASK) >> 2) as u8
+    }
+
+    /// Frame Subtype (4 bits). Meaning depends on Frame Type. See
+    /// `FrameSubtype` constants.
+    pub fn frame_subtype(&self) -> u8 {
+        ((self.get() & fc_bits::SUBTYPE_MASK) >> 4) as u8
+    }
+
+    /// To DS flag (1 bit).
+    pub fn to_ds(&self) -> bool {
+        (self.get() & fc_bits::TO_DS_MASK) != 0
+    }
+
+    /// From DS flag (1 bit).
+    pub fn from_ds(&self) -> bool {
+        (self.get() & fc_bits::FROM_DS_MASK) != 0
+    }
+
+    /// More Fragments flag (1 bit).
+    pub fn more_fragments(&self) -> bool {
+        (self.get() & fc_bits::MORE_FRAGMENTS_MASK) != 0
+    }
+
+    /// Retry flag (1 bit).
+    pub fn retry(&self) -> bool {
+        (self.get() & fc_bits::RETRY_MASK) != 0
+    }
+
+    /// Power Management flag (1 bit).
+    pub fn power_management(&self) -> bool {
+        (self.get() & fc_bits::POWER_MANAGEMENT_MASK) != 0
+    }
+
+    /// More Data flag (1 bit).
+    pub fn more_data(&self) -> bool {
+        (self.get() & fc_bits::MORE_DATA_MASK) != 0
+    }
+
+    /// Protected Frame flag (1 bit) (e.g., WEP or WPA/WPA2).
+    pub fn protected_frame(&self) -> bool {
+        (self.get() & fc_bits::PROTECTED_FRAME_MASK) != 0
+    }
+
+    /// Order flag (1 bit) (Strictly Ordered).
+    pub fn order(&self) -> bool {
+        (self.get() & fc_bits::ORDER_MASK) != 0
+    }
+}
+
+impl fmt::Debug for FrameControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameControl")
+            .field("value", &format_args!("0x{:04X}", self.get()))
+            .field("version", &self.protocol_version())
+            .field("type", &self.frame_type())
+            .field("subtype", &self.frame_subtype())
+            .field("to_ds", &self.to_ds())
+            .field("from_ds", &self.from_ds())
+            .field("more_frag", &self.more_fragments())
+            .field("retry", &self.retry())
+            .field("pwr_mgmt", &self.power_management())
+            .field("more_data", &self.more_data())
+            .field("protected", &self.protected_frame())
+            .field("order", &self.order())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+pub mod frame_type {
+    pub const MANAGEMENT: u8 = 0b00;
+    pub const CONTROL: u8 = 0b01;
+    pub const DATA: u8 = 0b10;
+    // 0b11 is reserved
+}
+
+#[cfg(test)]
+pub mod data_subtype {
+    pub const DATA: u8 = 0b0000;
+    pub const DATA_CF_ACK: u8 = 0b0001;
+    pub const DATA_CF_POLL: u8 = 0b0010;
+    pub const DATA_CF_ACK_POLL: u8 = 0b0011;
+    pub const NULL: u8 = 0b0100; // No data
+    pub const CF_ACK: u8 = 0b0101; // No data
+    pub const CF_POLL: u8 = 0b0110; // No data
+    pub const CF_ACK_POLL: u8 = 0b0111; // No data
+    pub const QOS_DATA: u8 = 0b1000;
+    // Other QoS subtypes exist
+}
+
+/// IEEE 802.11 Frame Subtypes for Management frames.
+pub mod management_subtype {
+    pub const ASSOCIATION_REQUEST: u8 = 0b0000;
+    pub const ASSOCIATION_RESPONSE: u8 = 0b0001;
+    pub const REASSOCIATION_REQUEST: u8 = 0b0010;
+    pub const REASSOCIATION_RESPONSE: u8 = 0b0011;
+    pub const PROBE_REQUEST: u8 = 0b0100;
+    pub const PROBE_RESPONSE: u8 = 0b0101;
+    // 0b0110, 0b0111 reserved
+    pub const BEACON: u8 = 0b1000;
+    pub const ATIM: u8 = 0b1001;
+    pub const DISASSOCIATION: u8 = 0b1010;
+    pub const AUTHENTICATION: u8 = 0b1011;
+    pub const DEAUTHENTICATION: u8 = 0b1100;
+    pub const ACTION: u8 = 0b1101;
+    // Other subtypes exist
+}
+
+/// Represents the 2-byte Sequence Control field.
+/// Fragment Number (4 bits), Sequence Number (12 bits).
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Copy, Clone, Debug)]
+pub struct SequenceControl {
+    pub field: U16<LittleEndian>,
+}
+
+mod sc_bits {
+    pub const FRAGMENT_NUMBER_MASK: u16 = 0x000F;
+    pub const SEQUENCE_NUMBER_MASK: u16 = 0xFFF0;
+    pub const SEQUENCE_NUMBER_SHIFT: u16 = 4;
+}
+impl SequenceControl {
+    pub fn new(value: u16) -> Self {
+        Self { field: U16::new(value) }
+    }
+    pub fn get(&self) -> u16 {
+        self.field.get()
+    }
+    pub fn fragment_number(&self) -> u8 {
+        (self.get() & sc_bits::FRAGMENT_NUMBER_MASK) as u8
+    }
+    pub fn sequence_number(&self) -> u16 {
+        (self.get() & sc_bits::SEQUENCE_NUMBER_MASK) >> sc_bits::SEQUENCE_NUMBER_SHIFT
+    }
+}
+
+/// Represents a generic IEEE 802.11 MAC header with 3 addresses.
+/// This is common for Data frames in an IBSS or frames to/from DS.
+/// The exact meaning of addr1, addr2, addr3 depends on ToDS/FromDS flags.
+/// For ToDS=0, FromDS=0 (e.g. IBSS data, management frames):
+///   Addr1: DA (Destination Address)
+///   Addr2: SA (Source Address)
+///   Addr3: BSSID
+/// For ToDS=1, FromDS=0 (e.g. Data from STA to AP):
+///   Addr1: BSSID (AP MAC)
+///   Addr2: SA (STA MAC)
+///   Addr3: DA
+/// For ToDS=0, FromDS=1 (e.g. Data from AP to STA):
+///   Addr1: DA (STA MAC)
+///   Addr2: BSSID (AP MAC)
+///   Addr3: SA
+/// A 4th address is present if ToDS=1 and FromDS=1 (WDS frames).
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Debug)]
+pub struct MacHeader3Addr {
+    /// Frame Control field.
+    pub frame_control: FrameControl,
+    /// Duration/ID field.
+    pub duration_id: U16<LittleEndian>,
+    /// Address 1. Meaning depends on ToDS/FromDS flags.
+    pub addr1: MacAddr,
+    /// Address 2. Meaning depends on ToDS/FromDS flags.
+    pub addr2: MacAddr,
+    /// Address 3. Meaning depends on ToDS/FromDS flags.
+    pub addr3: MacAddr,
+    /// Sequence Control field.
+    pub sequence_control: SequenceControl,
+    // Addr4 would be here if present (e.g. WDS)
+    // QoS Control would be here if it's a QoS Data frame
+    // HT Control would be after Addr4/QoS if present
+}
+
+impl MacHeader3Addr {
+    /// Creates a new generic 3-address MAC header.
+    pub fn new(
+        frame_control: FrameControl,
+        duration_id: u16,
+        addr1: MacAddr,
+        addr2: MacAddr,
+        addr3: MacAddr,
+        sequence_control: SequenceControl,
+    ) -> Self {
+        Self {
+            frame_control,
+            duration_id: U16::new(duration_id),
+            addr1,
+            addr2,
+            addr3,
+            sequence_control,
+        }
+    }
+}
+
+/// Represents an IEEE 802.11 Data frame header (basic, no QoS, 3 addresses).
+/// This is a common structure for simple data transmissions.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Debug)]
+pub struct DataFrameHeader {
+    /// Frame Control field. Type should be DATA.
+    pub frame_control: FrameControl,
+    /// Duration/ID field.
+    pub duration_id: U16<LittleEndian>,
+    /// Address 1: Typically Receiver Address (RA) or Destination Address (DA).
+    pub addr1: MacAddr,
+    /// Address 2: Typically Transmitter Address (TA) or Source Address (SA).
+    pub addr2: MacAddr,
+    /// Address 3: Varies (e.g., BSSID, SA, DA).
+    pub addr3: MacAddr,
+    /// Sequence Control field.
+    pub sequence_control: SequenceControl,
+    // QoS Control (2 bytes) would be here if frame_control indicates QoS Data.
+    // HT Control (4 bytes) might follow if it's an HT frame.
+}
+
+impl DataFrameHeader {
+    /// Creates a new Data Frame Header.
+    pub fn new(
+        frame_control: FrameControl,
+        duration_id: u16,
+        addr1: MacAddr,
+        addr2: MacAddr,
+        addr3: MacAddr,
+        sequence_control: SequenceControl,
+    ) -> Self {
+        Self {
+            frame_control,
+            duration_id: U16::new(duration_id),
+            addr1,
+            addr2,
+            addr3,
+            sequence_control,
+        }
+    }
+}
+
+/// CCMP Header (8 bytes).
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Debug, Copy, Clone)]
+pub struct CcmpHeader {
+    pub pn0: u8,
+    pub pn1: u8,
+    pub rsvd: u8,
+    pub key_id: u8, // Key ID (bits 6-7) | ExtIV (bit 5) | Rsvd (0-4)
+    pub pn2: u8,
+    pub pn3: u8,
+    pub pn4: u8,
+    pub pn5: u8,
+}
+
+/// Fixed parameters in an Association Request frame.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Debug, Copy, Clone)]
+pub struct AssociationRequestFixedFields {
+    pub capabilities: U16<LittleEndian>,
+    pub listen_interval: U16<LittleEndian>,
+}
+
+/// Fixed parameters in an Authentication frame (6 bytes).
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Debug, Copy, Clone)]
+pub struct AuthenticationFixedFields {
+    /// Authentication Algorithm Number (2 bytes).
+    pub algorithm: U16<LittleEndian>,
+    /// Authentication Transaction Sequence Number (2 bytes).
+    pub sequence: U16<LittleEndian>,
+    /// Status Code (2 bytes).
+    pub status: U16<LittleEndian>,
+}
+
+/// Fixed parameters in an Association Response frame (6 bytes).
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Unaligned, Immutable, KnownLayout, Debug, Copy, Clone)]
+pub struct AssociationResponseFixedFields {
+    /// Capability Information (2 bytes).
+    pub capabilities: U16<LittleEndian>,
+    /// Status Code (2 bytes).
+    pub status: U16<LittleEndian>,
+    /// Association ID (AID) (2 bytes).
+    pub aid: U16<LittleEndian>,
+}
+
+/// IEEE 802.11 Frame Type Enum
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameType {
+    Management = 0,
+    Control = 1,
+    Data = 2,
+    Reserved = 3,
+}
+
+/// IEEE 802.11 Data Frame Subtypes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSubType {
+    Data = 0,
+    DataCfAck = 1,
+    DataCfPoll = 2,
+    DataCfAckPoll = 3,
+    Nodata = 4,
+    CfAck = 5,
+    CfPoll = 6,
+    CfAckPoll = 7,
+    QosData = 8,
+    QosDataCfAck = 9,
+    QosDataCfPoll = 10,
+    QosDataCfAckPoll = 11,
+    QosNodata = 12,
+    QosCfAck = 13,
+    QosCfPoll = 14,
+    QosCfAckPoll = 15,
+}
+
+impl From<DataSubType> for u8 {
+    fn from(val: DataSubType) -> Self {
+        val as u8
+    }
+}
+
+/// Direction of the frame for conversion from IEEE 802.3
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameDirection {
+    /// Uplink: From Generic Station to Access Point (ToDS=1, FromDS=0)
+    ToAp,
+    /// Downlink: From Access Point to Generic Station (ToDS=0, FromDS=1)
+    FromAp,
+}
+
+/// A generic wrapper for IEEE 802.11 frames, providing helper methods.
+#[derive(Debug, Clone)]
+pub struct Ieee80211 {
+    bytes: Vec<u8>,
+}
+
+impl fmt::Display for Ieee80211 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ieee80211 {{ len: {} }}", self.bytes.len())
+    }
+}
+
+impl Ieee80211 {
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 10 {
+            return Err(format!("Packet too short: len {} < 10", bytes.len()));
+        }
+        Ok(Self { bytes: bytes.to_vec() })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn is_multicast(&self) -> bool {
+        // Addr1 is at offset 4
+        self.bytes[4] & 1 == 1
+    }
+
+    pub fn is_broadcast(&self) -> bool {
+        self.bytes[4..10] == [0xFF; 6]
+    }
+
+    pub fn needs_encryption(&self) -> bool {
+        // Frame Control byte 1, bit 6 (0x40) is Protected Frame
+        self.bytes[1] & 0x40 != 0
+    }
+
+    pub fn needs_decryption(&self) -> bool {
+        self.needs_encryption()
+    }
+
+    pub fn hdr_length(&self) -> usize {
+        if self.bytes.len() < 2 {
+            return 24;
+        } // Default safe
+        let fc = u16::from_le_bytes([self.bytes[0], self.bytes[1]]);
+        let to_ds = (fc & 0x0100) != 0;
+        let from_ds = (fc & 0x0200) != 0;
+        let mut len = if to_ds && from_ds { 30 } else { 24 };
+
+        // QoS Data check: Type Data (10) and Subtype has bit 3 (1000) set
+        // FC bits 2-3 are Type. FC bits 4-7 are Subtype.
+        // Type Data is 10 binary -> 0x0008 mask in u16?
+        // Byte 0: [Subtype 4][Type 2][Ver 2]
+        // Data Type: 10 binary -> bit 3 (0x08) set. Mask 0x0C.
+        // QoS Subtype: 1xxx binary -> bit 7 (0x80) set. Mask 0xF0.
+        if (fc & 0x000C) == 0x0008 && (fc & 0x0080) != 0 {
+            len += 2;
+        }
+
+        // HT Control check: Order bit 15 is set (0x8000) in 802.11n
+        if (fc & 0x8000) != 0 {
+            len += 4;
+        }
+
+        len
+    }
+
+    pub fn get_nonce(&self, pn: &[u8]) -> [u8; 13] {
+        let mut nonce = [0u8; 13];
+        // Priority (0)
+        nonce[0] = 0;
+        // Addr2 (TA) is at offset 10 for Data frames (ToDS=0/1, FromDS=0/1)
+        if self.bytes.len() >= 16 {
+            nonce[1..7].copy_from_slice(&self.bytes[10..16]);
+        }
+        // PN (PN5 at nonce[7], PN0 at nonce[12])
+        if pn.len() >= 6 {
+            nonce[7] = pn[0]; // PN5
+            nonce[8] = pn[1]; // PN4
+            nonce[9] = pn[2]; // PN3
+            nonce[10] = pn[3]; // PN2
+            nonce[11] = pn[4]; // PN1
+            nonce[12] = pn[5]; // PN0
+        }
+        nonce
+    }
+
+    pub fn get_payload(&self) -> Vec<u8> {
+        let offset = self.hdr_length();
+        if offset < self.bytes.len() { self.bytes[offset..].to_vec() } else { Vec::new() }
+    }
+
+    pub fn get_aad(&self) -> Vec<u8> {
+        let mut aad = Vec::new();
+        if self.bytes.len() < 24 {
+            return aad;
+        }
+
+        let fc = u16::from_le_bytes([self.bytes[0], self.bytes[1]]);
+        // Mask FC: Retry(11), PwrMgmt(12), MoreData(13) -> 0
+        // Protected(14) -> 1
+        let mut fc_masked = fc & !0x3800;
+        fc_masked |= 0x4000;
+
+        aad.extend_from_slice(&fc_masked.to_le_bytes());
+        aad.extend_from_slice(&self.bytes[4..10]); // Addr1
+        aad.extend_from_slice(&self.bytes[10..16]); // Addr2
+        aad.extend_from_slice(&self.bytes[16..22]); // Addr3
+
+        // Seq Ctrl masked (Sequence Number -> 0, Fragment Number preserved)
+        let sc = u16::from_le_bytes([self.bytes[22], self.bytes[23]]);
+        let sc_masked = sc & 0x000F;
+        aad.extend_from_slice(&sc_masked.to_le_bytes());
+
+        let to_ds = (fc & 0x0100) != 0;
+        let from_ds = (fc & 0x0200) != 0;
+        let has_addr4 = to_ds && from_ds;
+        let mut qos_offset = 24;
+
+        if has_addr4 && self.bytes.len() >= 30 {
+            aad.extend_from_slice(&self.bytes[24..30]); // Addr4
+            qos_offset = 30;
+        }
+
+        // QoS Control masked (TID kept, bits 4-15 -> 0)
+        let is_qos = (fc & 0x000C) == 0x0008 && (fc & 0x0080) != 0;
+        if is_qos && self.bytes.len() >= qos_offset + 2 {
+            let qos_ctrl_0 = self.bytes[qos_offset];
+            aad.push(qos_ctrl_0 & 0x0F);
+            aad.push(0x00);
+        }
+
+        aad
+    }
+
+    pub fn get_packet_number(&self) -> [u8; 6] {
+        let offset = self.hdr_length();
+        if self.bytes.len() < offset + 8 {
+            return [0; 6];
+        }
+        let ccmp = &self.bytes[offset..offset + 8];
+        // PN0, PN1, Rsvd, KeyID, PN2, PN3, PN4, PN5
+        // Return [PN5, PN4, PN3, PN2, PN1, PN0]
+        [ccmp[7], ccmp[6], ccmp[5], ccmp[4], ccmp[1], ccmp[0]]
+    }
+
+    pub fn get_addr1(&self) -> MacAddress {
+        if self.bytes.len() < 10 {
+            return MacAddress::new([0; 6]);
+        }
+        MacAddress::new(self.bytes[4..10].try_into().unwrap())
+    }
+
+    pub fn get_addr2(&self) -> MacAddress {
+        if self.bytes.len() < 16 {
+            return MacAddress::new([0; 6]);
+        }
+        MacAddress::new(self.bytes[10..16].try_into().unwrap())
+    }
+
+    pub fn get_addr3(&self) -> MacAddress {
+        if self.bytes.len() < 22 {
+            return MacAddress::new([0; 6]);
+        }
+        MacAddress::new(self.bytes[16..22].try_into().unwrap())
+    }
+
+    pub fn get_fc(&self) -> u16 {
+        if self.bytes.len() < 2 {
+            return 0;
+        }
+        u16::from_le_bytes([self.bytes[0], self.bytes[1]])
+    }
+
+    pub fn is_to_ds(&self) -> bool {
+        (self.get_fc() & 0x0100) != 0
+    }
+
+    pub fn is_from_ds(&self) -> bool {
+        (self.get_fc() & 0x0200) != 0
+    }
+
+    pub fn get_destination(&self) -> MacAddress {
+        if self.is_to_ds() { self.get_addr3() } else { self.get_addr1() }
+    }
+
+    pub fn set_destination(&mut self, addr: &MacAddress) {
+        let offset = if self.is_to_ds() {
+            16 // Addr3
+        } else {
+            4 // Addr1
+        };
+        if self.bytes.len() >= offset + 6 {
+            self.bytes[offset..offset + 6].copy_from_slice(&addr.bytes);
+        }
+    }
+
+    pub fn get_source(&self) -> MacAddress {
+        if self.is_from_ds() {
+            if self.is_to_ds() {
+                if self.bytes.len() < 30 {
+                    return MacAddress::new([0; 6]);
+                }
+                MacAddress::new(self.bytes[24..30].try_into().unwrap())
+            } else {
+                self.get_addr3()
+            }
+        } else {
+            self.get_addr2()
+        }
+    }
+
+    pub fn get_bssid(&self) -> Option<MacAddress> {
+        if self.is_to_ds() && self.is_from_ds() {
+            None
+        } else if self.is_to_ds() {
+            Some(self.get_addr1())
+        } else if self.is_from_ds() {
+            Some(self.get_addr2())
+        } else {
+            Some(self.get_addr3())
+        }
+    }
+
+    pub fn is_mgmt(&self) -> bool {
+        (self.get_fc() & 0x000C) == 0
+    }
+
+    pub fn is_data(&self) -> bool {
+        (self.get_fc() & 0x000C) == 0x0008
+    }
+
+    pub fn stype(&self) -> u8 {
+        ((self.get_fc() & 0x00F0) >> 4) as u8
+    }
+
+    pub fn is_to_ap(&self) -> bool {
+        self.is_to_ds() && !self.is_from_ds()
+    }
+
+    pub fn is_eapol(&self) -> Result<bool, String> {
+        let offset = self.hdr_length();
+
+        if self.bytes.len() < offset + 8 {
+            return Ok(false);
+        }
+        let llc = &self.bytes[offset..offset + 8];
+        if llc == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E] { Ok(true) } else { Ok(false) }
+    }
+
+    pub fn is_qos_data(&self) -> bool {
+        self.is_data() && (self.stype() & 0x8 != 0)
+    }
+
+    pub fn is_qos_nodata(&self) -> bool {
+        self.is_data() && self.stype() == DataSubType::QosNodata as u8
+    }
+
+    pub fn decode_full(bytes: &[u8]) -> Result<Self, String> {
+        Ok(Self { bytes: bytes.to_vec() })
+    }
+
+    pub fn encode_to_vec(&self) -> Result<Vec<u8>, String> {
+        Ok(self.bytes.clone())
+    }
+
+    pub fn from_ieee8023(
+        packet: &[u8],
+        bssid: MacAddress,
+        direction: FrameDirection,
+        seq: u16,
+    ) -> Result<Self, String> {
+        Self::from_ieee8023_qos(packet, bssid, direction, false, seq)
+    }
+
+    pub fn from_ieee8023_qos(
+        packet: &[u8],
+        bssid: MacAddress,
+        direction: FrameDirection,
+        is_qos: bool,
+        seq: u16,
+    ) -> Result<Self, String> {
+        if packet.len() < 14 {
+            return Err("Packet too short".into());
+        }
+        let dst = MacAddress::new(
+            packet[0..6].try_into().map_err(|e: std::array::TryFromSliceError| e.to_string())?,
+        );
+        let src = MacAddress::new(
+            packet[6..12].try_into().map_err(|e: std::array::TryFromSliceError| e.to_string())?,
+        );
+        let ethertype = [packet[12], packet[13]];
+        let payload = &packet[14..];
+
+        let mut new_packet = Vec::new();
+        // If is_qos: Data (0x88)
+        let fc: u16 = match (direction, is_qos) {
+            (FrameDirection::FromAp, true) => 0x0288,
+            (FrameDirection::FromAp, false) => 0x0208,
+            (FrameDirection::ToAp, true) => 0x0188,
+            (FrameDirection::ToAp, false) => 0x0108,
+        };
+        new_packet.extend_from_slice(&fc.to_le_bytes());
+        new_packet.extend_from_slice(&0u16.to_le_bytes()); // Duration/ID
+
+        match direction {
+            FrameDirection::FromAp => {
+                // Downlink (AP -> STA):
+                // Addr1 (RA) = Destination (Client)
+                new_packet.extend_from_slice(&dst.bytes);
+                // Addr2 (TA) = BSSID (AP)
+                new_packet.extend_from_slice(&bssid.bytes);
+                // Addr3 (SA) = Source (Original Source)
+                new_packet.extend_from_slice(&src.bytes);
+            }
+            FrameDirection::ToAp => {
+                // Uplink/ToDS (STA -> AP):
+                // Addr1 (RA) = BSSID (AP)
+                new_packet.extend_from_slice(&bssid.bytes);
+                // Addr2 (TA) = Source (Client)
+                new_packet.extend_from_slice(&src.bytes);
+                // Addr3 (DA) = Destination
+                new_packet.extend_from_slice(&dst.bytes);
+            }
+        }
+
+        let seq_ctrl = seq << 4;
+        new_packet.extend_from_slice(&seq_ctrl.to_le_bytes()); // Sequence Control
+
+        // QoS Control (if present)
+        if is_qos {
+            // TID 0, no EOSP, no Ack Policy, no AMSDU
+            new_packet.extend_from_slice(&[0x00, 0x00]);
+        }
+
+        // LLC/SNAP
+        new_packet.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        new_packet.extend_from_slice(&ethertype);
+
+        new_packet.extend_from_slice(payload);
+
+        Ok(Self { bytes: new_packet })
+    }
+
+    pub fn to_ieee8023(&self) -> Result<Vec<u8>, String> {
+        let da = self.get_destination();
+        let sa = self.get_source();
+        let payload = self.get_payload();
+
+        // Check LLC/SNAP: AA AA 03 00 00 00
+        if payload.len() < 8 || payload[0..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
+            return Err("Not LLC/SNAP encapsulated or unknown OUI".into());
+        }
+
+        // EtherType is at offset 6
+        let ethertype = &payload[6..8];
+        let data = &payload[8..];
+
+        let mut eth_frame = Vec::with_capacity(14 + data.len());
+        eth_frame.extend_from_slice(&da.bytes);
+        eth_frame.extend_from_slice(&sa.bytes);
+        eth_frame.extend_from_slice(ethertype);
+        eth_frame.extend_from_slice(data);
+        Ok(eth_frame)
+    }
+
+    pub fn into_from_ap(&self) -> Result<Ieee80211FromAp, String> {
+        let fc = self.get_fc();
+        let ftype = match (fc & 0x000C) >> 2 {
+            0 => FrameType::Management,
+            1 => FrameType::Control,
+            2 => FrameType::Data,
+            _ => FrameType::Reserved,
+        };
+        let stype = ((fc & 0x00F0) >> 4) as u8;
+
+        let is_qos = (fc & 0x000C) == 0x0008 && (stype & 0x08) != 0;
+        let qos_ctrl = if is_qos && self.bytes.len() >= 26 {
+            Some([self.bytes[24], self.bytes[25]])
+        } else {
+            None
+        };
+
+        Ok(Ieee80211FromAp {
+            duration_id: u16::from_le_bytes([self.bytes[2], self.bytes[3]]),
+            ftype,
+            stype,
+            destination: self.get_destination(),
+            source: self.get_source(),
+            bssid: self.get_bssid().unwrap_or(MacAddress::new([0; 6])),
+            seq_ctrl: u16::from_le_bytes([self.bytes[22], self.bytes[23]]),
+            qos_ctrl,
+            protected: if (fc & 0x4000) != 0 { 1 } else { 0 },
+            order: if (fc & 0x8000) != 0 { 1 } else { 0 },
+            more_frags: if (fc & 0x0400) != 0 { 1 } else { 0 },
+            retry: if (fc & 0x0800) != 0 { 1 } else { 0 },
+            pm: if (fc & 0x1000) != 0 { 1 } else { 0 },
+            more_data: if (fc & 0x2000) != 0 { 1 } else { 0 },
+            version: (fc & 0x0003) as u8,
+            payload: self.get_payload(),
+        })
+    }
+}
+
+/// Helper struct for creating Ieee80211 frames in tests.
+#[derive(Debug, Clone)]
+pub struct Ieee80211ToAp {
+    pub duration_id: u16,
+    pub ftype: FrameType,
+    pub stype: u8,
+    pub destination: MacAddress,
+    pub source: MacAddress,
+    pub bssid: MacAddress,
+    pub seq_ctrl: u16,
+    pub qos_ctrl: Option<[u8; 2]>,
+    pub protected: u8,
+    pub order: u8,
+    pub more_frags: u8,
+    pub retry: u8,
+    pub pm: u8,
+    pub more_data: u8,
+    pub version: u8,
+    pub payload: Vec<u8>,
+}
+
+impl Ieee80211ToAp {
+    pub fn encode_to_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut fc = 0u16;
+        fc |= (self.version as u16) & 0x03;
+        fc |= ((self.ftype as u16) & 0x03) << 2;
+        fc |= ((self.stype as u16) & 0x0F) << 4;
+        fc |= 0x0100; // ToDS=1
+
+        if self.protected != 0 {
+            fc |= 0x4000;
+        }
+        if self.order != 0 {
+            fc |= 0x8000;
+        }
+        if self.more_frags != 0 {
+            fc |= 0x0400;
+        }
+        if self.retry != 0 {
+            fc |= 0x0800;
+        }
+        if self.pm != 0 {
+            fc |= 0x1000;
+        }
+        if self.more_data != 0 {
+            fc |= 0x2000;
+        }
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&fc.to_le_bytes());
+        bytes.extend_from_slice(&self.duration_id.to_le_bytes());
+        bytes.extend_from_slice(&self.bssid.bytes); // Addr1 (BSSID)
+        bytes.extend_from_slice(&self.source.bytes); // Addr2 (SA)
+        bytes.extend_from_slice(&self.destination.bytes); // Addr3 (DA)
+        bytes.extend_from_slice(&self.seq_ctrl.to_le_bytes());
+        if let Some(qos) = self.qos_ctrl {
+            bytes.extend_from_slice(&qos);
+        }
+        bytes.extend_from_slice(&self.payload);
+
+        Ok(bytes)
+    }
+}
+
+impl TryFrom<Ieee80211ToAp> for Ieee80211 {
+    type Error = String;
+    fn try_from(val: Ieee80211ToAp) -> Result<Self, Self::Error> {
+        let bytes = val.encode_to_bytes()?;
+        Ok(Ieee80211 { bytes })
+    }
+}
+
+/// Helper struct for creating Ieee80211 frames from AP.
+#[derive(Debug, Clone)]
+pub struct Ieee80211FromAp {
+    pub duration_id: u16,
+    pub ftype: FrameType,
+    pub stype: u8,
+    pub destination: MacAddress,
+    pub source: MacAddress,
+    pub bssid: MacAddress,
+    pub seq_ctrl: u16,
+    pub qos_ctrl: Option<[u8; 2]>,
+    pub protected: u8,
+    pub order: u8,
+    pub more_frags: u8,
+    pub retry: u8,
+    pub pm: u8,
+    pub more_data: u8,
+    pub version: u8,
+    pub payload: Vec<u8>,
+}
+
+impl Ieee80211FromAp {
+    pub fn encode_to_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut fc = 0u16;
+        fc |= (self.version as u16) & 0x03;
+        fc |= ((self.ftype as u16) & 0x03) << 2;
+        fc |= ((self.stype as u16) & 0x0F) << 4;
+        fc |= 0x0200; // FromDS=1
+
+        if self.protected != 0 {
+            fc |= 0x4000;
+        }
+        if self.order != 0 {
+            fc |= 0x8000;
+        }
+        if self.more_frags != 0 {
+            fc |= 0x0400;
+        }
+        if self.retry != 0 {
+            fc |= 0x0800;
+        }
+        if self.pm != 0 {
+            fc |= 0x1000;
+        }
+        if self.more_data != 0 {
+            fc |= 0x2000;
+        }
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&fc.to_le_bytes());
+        bytes.extend_from_slice(&self.duration_id.to_le_bytes());
+        bytes.extend_from_slice(&self.destination.bytes); // Addr1 (DA)
+        bytes.extend_from_slice(&self.bssid.bytes); // Addr2 (BSSID)
+        bytes.extend_from_slice(&self.source.bytes); // Addr3 (SA)
+        bytes.extend_from_slice(&self.seq_ctrl.to_le_bytes());
+        if let Some(qos) = self.qos_ctrl {
+            bytes.extend_from_slice(&qos);
+        }
+        bytes.extend_from_slice(&self.payload);
+
+        Ok(bytes)
+    }
+}
+
+impl TryFrom<Ieee80211FromAp> for Ieee80211 {
+    type Error = String;
+    fn try_from(val: Ieee80211FromAp) -> Result<Self, Self::Error> {
+        let bytes = val.encode_to_bytes()?;
+        Ok(Ieee80211 { bytes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use zerocopy::Ref;
+
+    use super::*;
+    use crate::ieee80211::{BeaconFrameHeader, data_subtype, frame_type, management_subtype};
+
+    #[test]
+    fn test_struct_sizes() {
+        assert_eq!(size_of::<FrameControl>(), 2);
+        assert_eq!(size_of::<SequenceControl>(), 2);
+        assert_eq!(size_of::<MacAddr>(), 6);
+        // FC (2) + Dur (2) + Addr1 (6) + Addr2 (6) + Addr3 (6) + SeqCtl (2) = 24
+        assert_eq!(size_of::<MacHeader3Addr>(), 24);
+        assert_eq!(size_of::<DataFrameHeader>(), 24);
+        assert_eq!(size_of::<BeaconFrameHeader>(), 24);
+    }
+
+    #[test]
+    fn test_frame_control_parsing() {
+        // Example FrameControl value:
+        // Protocol Version: 0
+        // Type: Data (0b10)
+        // Subtype: Data (0b0000)
+        // ToDS=1, FromDS=0 -> 0b00000001 = 0x01
+        // So, 0x0108 (byte order on wire: 08 01)
+        let fc_val: u16 = 0x0108;
+        let fc = FrameControl::new(fc_val);
+        assert_eq!(fc.protocol_version(), 0);
+        assert_eq!(fc.frame_type(), frame_type::DATA); // 0b10 = 2
+        assert_eq!(fc.frame_subtype(), data_subtype::DATA); // 0b0000 = 0
+        assert!(fc.to_ds());
+        assert!(!fc.from_ds());
+    }
+
+    #[test]
+    fn test_frame_control_all_flags() {
+        // All flags set, except protocol version (usually 0)
+        // Type=MGMT (00), Subtype=Beacon (1000) -> 001000 = 0x20
+        // ToDS=1, FromDS=1, MoreFrag=1, Retry=1, PwrMgmt=1, MoreData=1, Protected=1,
+        // Order=1 -> 11111111 = 0xFF FC value: 0xFF80 (LSB: Type=MGMT 00,
+        // Subtype=Beacon 1000 => 10000000 = 0x80; MSB: All flags set => 11111111 =
+        // 0xFF)
+        let fc_val: u16 = 0xFF80;
+        let fc = FrameControl::new(fc_val);
+        assert_eq!(fc.protocol_version(), 0);
+        assert_eq!(fc.frame_type(), frame_type::MANAGEMENT);
+        assert_eq!(fc.frame_subtype(), management_subtype::BEACON);
+        assert!(
+            fc.to_ds()
+                && fc.from_ds()
+                && fc.more_fragments()
+                && fc.retry()
+                && fc.power_management()
+                && fc.more_data()
+                && fc.protected_frame()
+                && fc.order()
+        );
+
+        let fc_default = FrameControl::new(0x0000); // All flags zero, type=MGMT, subtype=AssocReq
+        assert!(!fc_default.to_ds() && !fc_default.from_ds() && !fc_default.protected_frame());
+    }
+    #[test]
+    fn test_sequence_control_parsing() {
+        // SeqNo = 10 (0xA), FragNo = 1 (0x1)
+        // Value = (10 << 4) | 1 = (0xA0) | 1 = 0xA1
+        let sc = SequenceControl::new(0x00A1); // Stored as little-endian
+        assert_eq!(sc.sequence_number(), 10);
+        assert_eq!(sc.fragment_number(), 1);
+    }
+
+    #[test]
+    fn test_data_frame_header_parsing() {
+        let bytes: [u8; 24] = [
+            0x08, 0x01, // FrameControl: Data, ToDS=1 (0x0108)
+            0x00, 0x00, // DurationID
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // Addr1 (BSSID)
+            0x11, 0x12, 0x13, 0x14, 0x15, 0x16, // Addr2 (SA)
+            0x21, 0x22, 0x23, 0x24, 0x25, 0x26, // Addr3 (DA)
+            0xA1, 0x00, // SequenceControl: Seq=10, Frag=1 (0x00A1)
+        ];
+
+        let header = Ref::<&[u8], DataFrameHeader>::from_bytes(&bytes)
+            .expect("Failed to parse DataFrameHeader");
+
+        assert_eq!(header.frame_control.get(), 0x0108);
+        assert!(header.frame_control.to_ds());
+        assert!(!header.frame_control.from_ds());
+        assert_eq!(header.frame_control.frame_type(), frame_type::DATA);
+        assert_eq!(header.addr1.bytes, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        assert_eq!(header.sequence_control.sequence_number(), 10);
+        assert_eq!(header.sequence_control.fragment_number(), 1);
+    }
+
+    #[test]
+    fn test_beacon_frame_header_parsing() {
+        let bytes: [u8; 24] = [
+            0x80, 0x00, // FrameControl: Beacon (MGMT type 00, subtype 1000 -> 0x0080)
+            0x00, 0x00, // Duration
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // DA (Broadcast)
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, // SA (BSSID)
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, // BSSID
+            0x12,
+            0x03, // SequenceControl: Value 0x0312 (Seq=0x31, Frag=2). LE bytes: 0x12, 0x03.
+        ];
+
+        let header = Ref::<&[u8], BeaconFrameHeader>::from_bytes(&bytes)
+            .expect("Failed to parse BeaconFrameHeader");
+
+        assert_eq!(header.frame_control.get(), 0x0080);
+        assert!(!header.frame_control.to_ds());
+        assert!(!header.frame_control.from_ds());
+        assert_eq!(header.frame_control.frame_type(), frame_type::MANAGEMENT);
+        assert_eq!(header.frame_control.frame_subtype(), management_subtype::BEACON);
+        assert_eq!(header.da.bytes, [0xFF; 6]);
+        assert_eq!(header.sa.bytes, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(header.bssid.bytes, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(header.sequence_control.get(), 0x0312); // Value as read
+        assert_eq!(header.sequence_control.sequence_number(), 0x031); // 49
+        assert_eq!(header.sequence_control.fragment_number(), 2);
+    }
+    #[test]
+    fn test_qos_data_parsing() {
+        // QoS Data Frame:
+        // Frame Control: 0x88 (Type=Data, Subtype=QoS Data)
+        // Flags: 0x01 (ToDS) -> 0x0188
+        // Duration: 0
+        // Addr1 (BSSID): 01:02:03:04:05:06
+        // Addr2 (SA): 11:12:13:14:15:16
+        // Addr3 (DA): 21:22:23:24:25:26
+        // Seq: 0
+        // QoS Control: 0x0000
+        // Payload: DEADBEEF
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x88, 0x01]); // FC
+        bytes.extend_from_slice(&[0x00, 0x00]); // Duration
+        bytes.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]); // Addr1
+        bytes.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16]); // Addr2
+        bytes.extend_from_slice(&[0x21, 0x22, 0x23, 0x24, 0x25, 0x26]); // Addr3
+        bytes.extend_from_slice(&[0x00, 0x00]); // Seq
+        bytes.extend_from_slice(&[0x00, 0x00]); // QoS Control
+        bytes.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // Payload
+
+        let frame = Ieee80211::decode_full(&bytes).expect("Failed to decode QoS Data");
+
+        assert!(frame.is_qos_data());
+        assert_eq!(frame.get_payload(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn test_from_ieee8023_downlink() {
+        let payload = [0xde, 0xad, 0xbe, 0xef];
+        let mut eth_frame = Vec::new();
+        let dst = MacAddress::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        let src = MacAddress::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let bssid = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+
+        eth_frame.extend_from_slice(&dst.bytes);
+        eth_frame.extend_from_slice(&src.bytes);
+        eth_frame.extend_from_slice(&[0x08, 0x00]); // IPv4
+        eth_frame.extend_from_slice(&payload);
+
+        let frame = Ieee80211::from_ieee8023(&eth_frame, bssid, FrameDirection::FromAp, 100)
+            .expect("Failed to convert");
+
+        // Verify Flags
+        // FC should be Data(2) | FromDS(1) -> 0x0208
+        // Little Endian: 08 02
+        assert_eq!(frame.bytes[0], 0x08);
+        assert_eq!(frame.bytes[1], 0x02);
+
+        assert!(frame.is_data());
+        assert!(!frame.is_to_ds());
+        assert!(frame.is_from_ds());
+
+        // Verify Addresses
+        assert_eq!(frame.get_destination(), dst);
+        assert_eq!(frame.get_source(), src);
+        assert_eq!(frame.get_bssid(), Some(bssid));
+
+        // Verify addresses locations manually to ensure order
+        // Addr1 (DA)
+        assert_eq!(&frame.bytes[4..10], dst.bytes);
+        // Addr2 (BSSID)
+        assert_eq!(&frame.bytes[10..16], bssid.bytes);
+        // Addr3 (SA)
+        assert_eq!(&frame.bytes[16..22], src.bytes);
+    }
+
+    #[test]
+    fn test_from_ieee8023_uplink() {
+        let payload = [0xde, 0xad, 0xbe, 0xef];
+        let mut eth_frame = Vec::new();
+        let dst = MacAddress::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        let src = MacAddress::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let bssid = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+
+        eth_frame.extend_from_slice(&dst.bytes);
+        eth_frame.extend_from_slice(&src.bytes);
+        eth_frame.extend_from_slice(&[0x08, 0x00]); // IPv4
+        eth_frame.extend_from_slice(&payload);
+
+        let frame = Ieee80211::from_ieee8023(&eth_frame, bssid, FrameDirection::ToAp, 100)
+            .expect("Failed to convert");
+
+        // Verify Flags
+        // FC should be Data(2) | ToDS(1) -> 0x0108
+        // Little Endian: 08 01
+        assert_eq!(frame.bytes[0], 0x08);
+        assert_eq!(frame.bytes[1], 0x01);
+
+        assert!(frame.is_data());
+        assert!(frame.is_to_ds());
+        assert!(!frame.is_from_ds());
+
+        // Verify Addresses
+        assert_eq!(frame.get_destination(), dst);
+        assert_eq!(frame.get_source(), src);
+        assert_eq!(frame.get_bssid(), Some(bssid));
+
+        // Verify addresses locations manually to ensure order
+        // Addr1 (BSSID)
+        assert_eq!(&frame.bytes[4..10], bssid.bytes);
+        // Addr2 (SA)
+        assert_eq!(&frame.bytes[10..16], src.bytes);
+        // Addr3 (DA)
+        assert_eq!(&frame.bytes[16..22], dst.bytes);
+    }
+
+    #[test]
+    fn test_into_from_ap_qos_preservation() {
+        // QoS Data Frame (ToDS=1):
+        // Frame Control: 0x88 (Type=Data, Subtype=QoS Data)
+        // Flags: 0x01 (ToDS) -> 0x0188
+        // Duration: 0
+        // Addr1 (BSSID): 01:02:03:04:05:06
+        // Addr2 (SA): 11:12:13:14:15:16
+        // Addr3 (DA): 21:22:23:24:25:26
+        // Seq: 0
+        // QoS Control: 0x1234
+        // Payload: DEADBEEF
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x88, 0x01]); // FC
+        bytes.extend_from_slice(&[0x00, 0x00]); // Duration
+        bytes.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]); // BSSID
+        bytes.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16]); // SA
+        bytes.extend_from_slice(&[0x21, 0x22, 0x23, 0x24, 0x25, 0x26]); // DA
+        bytes.extend_from_slice(&[0x00, 0x00]); // Seq
+        bytes.extend_from_slice(&[0x12, 0x34]); // QoS Control
+        bytes.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // Payload
+
+        let frame = Ieee80211::decode_full(&bytes).expect("Failed to decode QoS Data");
+
+        // Convert the frame to represent a transmission *from* the AP.
+        let from_ap = frame.into_from_ap().expect("Failed to convert into_from_ap");
+
+        // Assert the extracted values match exactly what was parsed from the source
+        // frame
+        assert_eq!(from_ap.qos_ctrl, Some([0x12, 0x34]));
+        assert_eq!(from_ap.payload, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // Re-encode to test encoding behavior.
+        let encoded_bytes = from_ap.encode_to_bytes().expect("Failed to encode into bytes");
+
+        // Validate that QoS is accurately written back out.
+        let re_decoded_frame =
+            Ieee80211::decode_full(&encoded_bytes).expect("Failed to re-decode into_from_ap bytes");
+
+        assert!(re_decoded_frame.is_qos_data());
+        assert_eq!(re_decoded_frame.get_payload(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(re_decoded_frame.bytes[24..26], [0x12, 0x34]);
+    }
+}

@@ -1,3 +1,6 @@
+# Copyright 2026 The Android Open Source Project
+# SPDX-License-Identifier: Apache-2.0
+
 """Setup file for netsim-grpc.
 
 Use setup.cfg to configure your project.
@@ -30,9 +33,6 @@ class ProtoBuild(build_py):
     proto_dir = path.join(proto_root_dir, "netsim")
     rootcanal_proto_root_dir = path.join(
         aosp_dir,
-        "packages",
-        "modules",
-        "Bluetooth",
         "tools",
         "rootcanal",
         "proto",

@@ -1,23 +1,12 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 use crate::http_server::http_handlers::{create_filename_hash_set, handle_connection};
 
 use crate::http_server::thread_pool::ThreadPool;
 use crate::links::link::LinkManager;
 use log::{info, warn};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread;
 
@@ -25,7 +14,11 @@ const DEFAULT_HTTP_PORT: u16 = 7681;
 
 /// Bind HTTP Server to IPv4 or IPv6 based on availability.
 fn bind_listener(http_port: u16) -> Result<TcpListener, std::io::Error> {
-    TcpListener::bind(("localhost", http_port))
+    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, http_port)))
+        .or_else(|e| {
+            warn!("Failed to bind to 127.0.0.1:{http_port} in netsimd frontend http server. Trying [::1]:{http_port}. {e:?}");
+            TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, http_port)))
+        })
 }
 
 /// Start the HTTP Server.

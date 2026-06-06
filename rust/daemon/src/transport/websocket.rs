@@ -1,16 +1,5 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 use std::sync::{Arc, Mutex};
 use std::{collections::HashMap, io::Cursor, net::TcpStream};
@@ -20,13 +9,13 @@ use http::Request;
 use log::{error, info, warn};
 use netsim_proto::common::ChipKind;
 use netsim_proto::startup::DeviceInfo as ProtoDeviceInfo;
-use tungstenite::{protocol::Role, Message, WebSocket};
+use tungstenite::{Message, WebSocket, protocol::Role};
 
 use crate::devices::chip;
 use crate::devices::devices_handler::{add_chip, remove_chip};
 use crate::http_server::server_response::ResponseWritable;
 use crate::wireless;
-use crate::wireless::packet::{register_transport, unregister_transport, Response};
+use crate::wireless::packet::{Response, register_transport, unregister_transport};
 
 use super::h4;
 

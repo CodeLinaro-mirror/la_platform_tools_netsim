@@ -1,16 +1,5 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 #![allow(clippy::empty_line_after_doc_comments)]
 
@@ -19,13 +8,13 @@ use crate::devices::chip::{self, ChipIdentifier};
 use crate::devices::devices_handler::{add_chip, remove_chip};
 use crate::transport::h4;
 use crate::wireless;
-use crate::wireless::packet::{register_transport, unregister_transport, Response};
+use crate::wireless::packet::{Response, register_transport, unregister_transport};
 use bytes::Bytes;
 use log::{error, info, warn};
 use netsim_proto::common::ChipKind;
 use netsim_proto::startup::DeviceInfo as ProtoDeviceInfo;
 use std::io::{ErrorKind, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 
 // The HCI server implements the Bluetooth UART transport protocol
@@ -64,7 +53,11 @@ pub fn run_socket_transport(hci_port: u16) {
 }
 
 fn accept_incoming(hci_port: u16) -> std::io::Result<()> {
-    let listener = TcpListener::bind(("localhost", hci_port))?;
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, hci_port))).or_else(|e| {
+            warn!("Failed to bind to 127.0.0.1:{hci_port} in netsimd socket server, Trying [::1]:{hci_port}. {e:?}");
+            TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, hci_port)))
+        }
+    )?;
     info!("Hci socket server is listening on: {hci_port}");
 
     for stream in listener.incoming() {
@@ -144,7 +137,11 @@ fn reader(mut tcp_rx: TcpStream, kind: ChipKind, chip_id: ChipIdentifier) -> std
                     return Ok(());
                 }
                 Err(e) => {
-                    error!("End socket reader connection with {}. Failed to reading hci control packet: {:?}",  &tcp_rx.peer_addr().unwrap(), e);
+                    error!(
+                        "End socket reader connection with {}. Failed to reading hci control packet: {:?}",
+                        &tcp_rx.peer_addr().unwrap(),
+                        e
+                    );
                     return Ok(());
                 }
             }

@@ -1,16 +1,5 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 use crate::args::DebugArgs;
 use crate::wifi::error::{WifiError, WifiResult};
@@ -163,7 +152,7 @@ impl Medium {
         self.clients.read().unwrap().contains_key(&client_id)
     }
 
-    fn stations(&self) -> impl Iterator<Item = Arc<Station>> {
+    fn stations(&self) -> impl Iterator<Item = Arc<Station>> + use<> {
         self.stations.read().expect("RwLock poisoned").clone().into_values()
     }
 
@@ -700,7 +689,7 @@ fn build_tx_info(hwsim_msg: &HwsimMsg) -> WifiResult<HwsimMsg> {
 mod tests {
     use super::*;
     use crate::wifi::hostapd;
-    use netsim_packets::ieee80211::{parse_mac_address, FrameType, Ieee80211, Ieee80211ToAp};
+    use netsim_packets::ieee80211::{FrameType, Ieee80211, Ieee80211ToAp, parse_mac_address};
 
     #[test]
     fn test_get_plaintext_ieee80211() {

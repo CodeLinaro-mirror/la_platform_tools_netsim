@@ -1,16 +1,5 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 #![allow(clippy::empty_line_after_doc_comments)]
 
@@ -167,14 +156,14 @@ pub fn new_test_beacon(idx: u32, interval: u64) {
     use crate::devices::devices_handler::create_device;
     use netsim_proto::common::ChipKind;
     use netsim_proto::frontend::CreateDeviceRequest;
+    use netsim_proto::model::ChipCreate as ChipCreateProto;
+    use netsim_proto::model::DeviceCreate as DeviceCreateProto;
     use netsim_proto::model::chip::ble_beacon::{
         AdvertiseData as AdvertiseDataProto, AdvertiseSettings as AdvertiseSettingsProto,
     };
     use netsim_proto::model::chip_create::{
         BleBeaconCreate as BleBeaconCreateProto, Chip as ChipProto,
     };
-    use netsim_proto::model::ChipCreate as ChipCreateProto;
-    use netsim_proto::model::DeviceCreate as DeviceCreateProto;
     use protobuf::MessageField;
 
     let beacon_proto = BleBeaconCreateProto {

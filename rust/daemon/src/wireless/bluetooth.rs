@@ -1,31 +1,20 @@
-// Copyright 2023 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2023 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 use crate::devices::chip::ChipIdentifier;
 use crate::ffi::ffi_bluetooth;
 use crate::wireless::{WirelessChip, WirelessChipImpl};
 
 use bytes::Bytes;
-use cxx::{let_cxx_string, CxxString, CxxVector};
+use cxx::{CxxString, CxxVector, let_cxx_string};
 use log::{error, info};
 use netsim_proto::config::Bluetooth as BluetoothConfig;
 use netsim_proto::configuration::Controller as RootcanalController;
+use netsim_proto::model::Chip as ProtoChip;
 use netsim_proto::model::chip::Bluetooth as ProtoBluetooth;
 use netsim_proto::model::chip::Radio as ProtoRadio;
-use netsim_proto::model::Chip as ProtoChip;
 use netsim_proto::stats::invalid_packet::Reason as InvalidPacketReason;
-use netsim_proto::stats::{netsim_radio_stats, InvalidPacket, NetsimRadioStats as ProtoRadioStats};
+use netsim_proto::stats::{InvalidPacket, NetsimRadioStats as ProtoRadioStats, netsim_radio_stats};
 use protobuf::{Enum, Message, MessageField};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

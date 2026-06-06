@@ -1,18 +1,8 @@
 #!/usr/bin/env python3
-#
 # Copyright 2024 - The Android Open Source Project
+# SPDX-License-Identifier: Apache-2.0
+
 #
-# Licensed under the Apache License, Version 2.0 (the',  help="License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an',  help="AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 
 import glob
 import logging
@@ -33,6 +23,7 @@ from utils import (
 )
 
 OBJS_DIR = AOSP_ROOT / "tools" / "netsim" / "objs"
+BAZEL_OUT_DIR = AOSP_ROOT / "bazel-bin" / "external" / "netsim+"
 PLATFORM_SYSTEM = platform.system()
 PLATFORM_MACHINE = platform.machine()
 
@@ -74,7 +65,14 @@ class InstallEmulatorManager:
       used for Android Build Bots.
   """
 
-  def __init__(self, buildbot, out_dir, target, local_emulator_dir, build_id):
+  def __init__(
+      self,
+      buildbot,
+      out_dir,
+      target,
+      local_emulator_dir,
+      build_id,
+  ):
     """Initializes the instances based on environment
 
     Args:
@@ -87,6 +85,10 @@ class InstallEmulatorManager:
     self.target = target
     self.local_emulator_dir = local_emulator_dir
     self.build_id = build_id
+    # For both Bazel and CMake, we use the distribution directory for local runs
+    # to ensure all artifacts (netsim + emulator) are in one place.
+    # OBJS_DIR is usually args.out_dir.
+    self.local_netsim_dir = Path(self.out_dir) / "distribution" / "emulator"
 
   def __os_name_fetch(self):
     """Obtains the os substring of the emulator artifact"""
@@ -116,7 +118,7 @@ class InstallEmulatorManager:
         return False
     else:
       # Without buildbots, this scripts is only runnable on Linux
-      # TODO: support local builds for Mac and Windows
+      # TODO: support local builds for Mac and Windows (if needed beyond local_emulator_dir)
       if PLATFORM_SYSTEM != "Linux" and not self.local_emulator_dir:
         logging.info(
             "The local case only works for Linux if you don't have"
@@ -125,13 +127,14 @@ class InstallEmulatorManager:
         return False
       # Check if the netsim has been built prior to install_emulator
       if not (
-          OBJS_DIR.exists()
-          and (OBJS_DIR / binary_extension("netsim")).exists()
-          and (OBJS_DIR / binary_extension("netsimd")).exists()
+          self.local_netsim_dir.exists()
+          and (self.local_netsim_dir / binary_extension("netsim")).exists()
+          and (self.local_netsim_dir / binary_extension("netsimd")).exists()
       ):
         logging.info(
-            "Please run 'scripts/build_tools.sh --Compile' "
-            "before running InstallEmulator"
+            "Please run 'scripts/build_tools.py --task Compile' or"
+            " 'scripts/build_tools.py --task CompileInstall' before running"
+            " InstallEmulator"
         )
         return False
     return True
@@ -189,20 +192,27 @@ class InstallEmulatorManager:
         os.remove(file)
     # Copy artifacts
     if self.buildbot:
-      shutil.copytree(
-          Path(self.out_dir) / "distribution" / "emulator",
-          emulator_filepath,
-          dirs_exist_ok=True,
-      )
+      # Copy netsim binaries
+      for binary in ["netsim", "netsimd"]:
+        binary_name = binary_extension(binary)
+        src_file = BAZEL_OUT_DIR / binary_name
+        if src_file.exists():
+          shutil.copy(src_file, emulator_filepath / binary_name)
+        else:
+          logging.warning(f"Binary not found: {src_file}")
+
+      # Copy netsim-ui
+      ui_src_dir = BAZEL_OUT_DIR / "netsim-ui"
+      if ui_src_dir.exists():
+        shutil.copytree(
+            ui_src_dir,
+            emulator_filepath / "netsim-ui",
+            dirs_exist_ok=True,
+        )
     else:
       shutil.copytree(
           emulator_filepath,
-          OBJS_DIR,
-          dirs_exist_ok=True,
-      )
-      shutil.copytree(
-          emulator_filepath,
-          OBJS_DIR / "distribution" / "emulator",
+          self.local_netsim_dir,
           dirs_exist_ok=True,
       )
 

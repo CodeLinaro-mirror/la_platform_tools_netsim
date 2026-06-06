@@ -1,16 +1,5 @@
 // Copyright 2025 The Android Open Source Project
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS-IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 //! `etherparse` provides a simplified interface for parsing a byte slice
 //! into a structured `Packet` object. It handles the logic of identifying
@@ -20,10 +9,10 @@
 //! The main entry point is the `parse` function, which takes a raw byte
 //! slice and returns an `Option<Packet>`. The `Packet` struct contains
 
-use crate::ethernet::{ether_type, EthernetPacket};
+use crate::ethernet::{EthernetPacket, ether_type};
 use crate::icmp::IcmpHeader;
 use crate::icmpv6::Icmpv6Header;
-use crate::ip::{Ipv4Header, Ipv6Header, Ipv6HopByHopHeader, IP_P_HOPOPTS, IP_P_ICMP, IP_P_ICMPV6};
+use crate::ip::{IP_P_HOPOPTS, IP_P_ICMP, IP_P_ICMPV6, Ipv4Header, Ipv6Header, Ipv6HopByHopHeader};
 use zerocopy::Ref;
 
 /// Represents the IP layer of a packet, supporting both IPv4 and IPv6.
@@ -146,7 +135,7 @@ mod tests {
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Checksum
         bytes.extend_from_slice(&[192, 168, 0, 1]); // Src Addr
         bytes.extend_from_slice(&[192, 168, 0, 2]); // Dst Addr
-                                                    // ICMP
+        // ICMP
         bytes.extend_from_slice(&[8, 0]); // Type, Code
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Checksum
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Identifier
@@ -166,7 +155,7 @@ mod tests {
         bytes.extend_from_slice(&[IP_P_ICMPV6, 64]); // Next Header, Hop Limit
         bytes.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // Src
         bytes.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // Dst
-                                                                                          // ICMPv6
+        // ICMPv6
         bytes.extend_from_slice(&[128, 0]); // Type, Code
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Checksum
         bytes.extend_from_slice(&[0, 0, 0, 0]); // Body

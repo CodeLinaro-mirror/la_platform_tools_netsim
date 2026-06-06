@@ -1,3 +1,6 @@
+# Copyright 2026 The Android Open Source Project
+# SPDX-License-Identifier: Apache-2.0
+
 """BLE test utils for netsim."""
 
 import logging
@@ -8,7 +11,6 @@ from mobly import asserts
 from mobly import utils
 from mobly.controllers import android_device
 from mobly.snippet import callback_event
-
 
 # Number of seconds for the target to stay BLE advertising.
 ADVERTISING_TIME = 120

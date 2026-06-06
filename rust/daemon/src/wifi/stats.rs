@@ -1,16 +1,5 @@
-// Copyright 2025 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     https://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2025 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
 
 //! Wi-Fi Statistics Module
 //! This module provides structures and functions for tracking and managing Wi-Fi related statistics.
@@ -18,8 +7,8 @@
 use crate::wifi::error::WifiError;
 use log::{debug, warn};
 use netsim_proto::stats::WifiStats as ProtoWifiStats;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
@@ -102,7 +91,8 @@ impl WifiStats {
             let window_bytes = throughput_values.window_bytes.load(Ordering::Relaxed);
             let elapsed = now.saturating_sub(start_time) as f64 / 1000.0;
             let current_throughput = (window_bytes as f64 / elapsed) as u32;
-            debug!("{} Throughput Result: Interval: {:.2} sec, Transfer: {:.2} MBytes, Current Throughput: {:.1} Mbits/sec, Previous Max Throughput: {:.1} Mbits/s",
+            debug!(
+                "{} Throughput Result: Interval: {:.2} sec, Transfer: {:.2} MBytes, Current Throughput: {:.1} Mbits/sec, Previous Max Throughput: {:.1} Mbits/s",
                 name,
                 elapsed,
                 (window_bytes as f64) / (1024.0 * 1024.0),

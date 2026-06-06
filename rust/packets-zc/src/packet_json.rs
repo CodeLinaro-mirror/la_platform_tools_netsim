@@ -1,16 +1,5 @@
 // Copyright 2025 The Android Open Source Project
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS-IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 //! `etherparse_json` provides functionality to serialize a parsed `Packet`
 //! object into a `serde_json::Value`. This is designed to produce JSON
@@ -80,7 +69,7 @@ mod tests {
         bytes.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]); // Dst
         bytes.extend_from_slice(&[0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB]); // Src
         bytes.extend_from_slice(&[0x08, 0x00]); // EtherType (IPv4)
-                                                // IPv4
+        // IPv4
         bytes.extend_from_slice(&[0x45, 0x00]); // Version, IHL, ToS
         bytes.extend_from_slice(&28u16.to_be_bytes()); // Total Length
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Identification
@@ -89,7 +78,7 @@ mod tests {
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Checksum
         bytes.extend_from_slice(&[192, 168, 0, 1]); // Src Addr
         bytes.extend_from_slice(&[192, 168, 0, 2]); // Dst Addr
-                                                    // ICMP
+        // ICMP
         bytes.extend_from_slice(&[8, 0]); // Type, Code
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Checksum
         bytes.extend_from_slice(&0u16.to_be_bytes()); // Identifier
