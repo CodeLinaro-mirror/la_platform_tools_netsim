@@ -205,6 +205,9 @@ pub enum Command<'a> {
     /// Calling line identification presentation
     #[command(tag = "AT+CLIP=")]
     SetClip(u8),
+    /// Query Calling line identification presentation
+    #[command(tag = "AT+CLIP?")]
+    QueryClip,
     /// Configure call mode
     #[command(tag = "AT+CMOD=")]
     SetCallMode(u8),
@@ -286,6 +289,9 @@ pub enum Command<'a> {
     /// 3GPP TS 27.005: Set broadcast config
     #[command(tag = "AT+CSCB=")]
     BroadcastConfig(u8, QuotedString<'a>, QuotedString<'a>),
+    /// 3GPP TS 27.005: Query broadcast config
+    #[command(tag = "AT+CSCB?")]
+    QueryBroadcastConfig,
     /// 3GPP TS 27.005: Set SMSC address
     #[command(tag = "AT+CSCA=")]
     SetSmscAddress(QuotedString<'a>),
