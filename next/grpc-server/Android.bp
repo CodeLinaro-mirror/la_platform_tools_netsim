@@ -20,6 +20,7 @@ rust_library_host {
         "libfutures",
         "libgrpcio",
         "libhex",
+        "libnetsim_next_ap_actor",
         "libnetsim_next_cell_actor",
         "libnetsim_next_device_actor",
         "libnetsim_next_device_api",
