@@ -21,6 +21,14 @@ impl<'a> AsRef<[u8]> for QuotedString<'a> {
     }
 }
 
+impl<'a> std::ops::Deref for QuotedString<'a> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
 impl<'a> Parsable<'a> for QuotedString<'a> {
     fn parse(input: &'a [u8]) -> IResult<&'a [u8], Self> {
         use nom::{bytes::complete::take_while, sequence::delimited};
@@ -279,9 +287,15 @@ pub enum Command<'a> {
     /// PDP context activate
     #[command(tag = "AT+CGACT=")]
     SetPdpContextActivate(u8, u8),
+    /// Query PDP context activate status
+    #[command(tag = "AT+CGACT?")]
+    QueryPdpContextActivate,
     /// PS attach or detach
     #[command(tag = "AT+CGATT=")]
     SetPsAttach(u8),
+    /// Query PS attach status
+    #[command(tag = "AT+CGATT?")]
+    QueryPsAttach,
     /// PDP context modify
     #[command(tag = "AT+CGCMOD=")]
     SetPdpContextModify(u8),
