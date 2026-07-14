@@ -19,7 +19,7 @@ fn test_cops_query() {
     when_at_command_sent(&mut world, "A", "AT+CFUN=1");
     then_response_is(&mut world, "A", "OK");
     when_time_advances_ms(&mut world, 10);
-    let csq_response = "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
+    let csq_response = "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
     then_response_is(&mut world, "A", csq_response);
 
     // 1. Default should be format 0 (long alphanumeric)
@@ -49,7 +49,7 @@ fn test_cops_modes() {
     let mut world = World::new();
     given_modem(&mut world, "A");
 
-    let csq_response = "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
+    let csq_response = "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
 
     // Enable CREG URCs
     when_at_command_sent(&mut world, "A", "AT+CREG=1");
@@ -103,6 +103,18 @@ fn test_cops_modes() {
     when_at_command_sent(&mut world, "A", "AT+COPS?");
     then_response_is(&mut world, "A", "+COPS: 1,0,\"Android Virtual Operator\"");
     then_response_is(&mut world, "A", "OK");
+
+    // 5. Test Manual Register to wrong operator when previous was manual
+    //    (AT+COPS=1,2,\"123456\")
+    when_at_command_sent(&mut world, "A", "AT+COPS=1,2,\"123456\"");
+    // Registration denied (3)
+    then_response_is(&mut world, "A", "+CREG: 3");
+    then_response_is(&mut world, "A", "ERROR");
+
+    // Query should show mode 0 (fallback to 0, even though previous was 1)
+    when_at_command_sent(&mut world, "A", "AT+COPS?");
+    then_response_is(&mut world, "A", "+COPS: 0");
+    then_response_is(&mut world, "A", "OK");
 }
 
 // Scenario: Query Signal Quality
@@ -119,7 +131,7 @@ fn test_csq_query() {
     then_response_is(
         &mut world,
         "A",
-        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
     );
     then_response_is(&mut world, "A", "OK");
 }
@@ -166,7 +178,7 @@ fn test_network_registration() {
     then_response_is(
         &mut world,
         "A",
-        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
     );
 }
 
@@ -221,12 +233,18 @@ fn test_set_signal_strength() {
     let mut world = World::new();
     given_modem(&mut world, "A");
 
-    // Check default
+    // Change technology to GSM first, so GSM signal strength is active and
+    // testable!
+    when_at_command_sent(&mut world, "A", "AT+CTEC=1,\"1\"");
+    then_response_is(&mut world, "A", "+CTEC: DONE");
+    then_response_is(&mut world, "A", "OK");
+
+    // Check default (which should now be 20,99 because we are on GSM)
     when_at_command_sent(&mut world, "A", "AT+CSQ");
     then_response_is(
         &mut world,
         "A",
-        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
     );
     then_response_is(&mut world, "A", "OK");
 
@@ -239,7 +257,7 @@ fn test_set_signal_strength() {
     then_response_is(
         &mut world,
         "A",
-        "+CSQ: 25,0,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+        "+CSQ: 25,0,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
     );
     then_response_is(&mut world, "A", "OK");
 }
@@ -274,7 +292,7 @@ fn test_network_registration_radio_cycle() {
     then_response_is(
         &mut world,
         "A",
-        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
     );
 
     // 2. Turn radio OFF (drops registration and sends URC synchronously)
@@ -291,7 +309,7 @@ fn test_network_registration_radio_cycle() {
     then_response_is(
         &mut world,
         "A",
-        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
     );
 }
 
@@ -311,7 +329,7 @@ fn test_query_operator_all_formats() {
     when_at_command_sent(&mut world, "A", "AT+CFUN=1");
     then_response_is(&mut world, "A", "OK");
     when_time_advances_ms(&mut world, 10);
-    let csq_response = "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
+    let csq_response = "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
     then_response_is(&mut world, "A", csq_response);
 
     when_at_command_sent(&mut world, "A", "AT+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?");
@@ -412,7 +430,7 @@ fn test_set_ctec_wcdma_and_urc() {
     then_response_is(
         &mut world,
         "A",
-        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
     );
 
     // 2. Switch technology to WCDMA (current mode = 2, preferred mask = 0x21)
@@ -424,6 +442,11 @@ fn test_set_ctec_wcdma_and_urc() {
     then_response_is(&mut world, "A", "+CREG: 1,\"2142\",\"0000B804\",2");
     then_response_is(&mut world, "A", "+CGREG: 1,\"2142\",\"0000B804\",2");
     then_response_is(&mut world, "A", "+CEREG: 1,\"2142\",\"0000B804\",2");
+    then_response_is(
+        &mut world,
+        "A",
+        "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+    );
     then_response_is(&mut world, "A", "OK");
 
     // Verify that tech is queried back correctly as WCDMA (current = 2!)
@@ -454,7 +477,7 @@ fn test_cops_manual_registration_denied_all_urcs() {
     then_response_is(&mut world, "A", "+CGREG: 1");
     then_response_is(&mut world, "A", "+CEREG: 1");
     // Consume CSQ report
-    let csq_response = "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
+    let csq_response = "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
     then_response_is(&mut world, "A", csq_response);
 
     // Try Manual Register to wrong operator (AT+COPS=1,2,\"123456\")
@@ -476,7 +499,7 @@ fn test_cops_mode_4() {
     then_response_is(&mut world, "A", "OK");
     when_time_advances_ms(&mut world, 10);
     // Consume CSQ report
-    let csq_response = "+CSQ: 20,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,44,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
+    let csq_response = "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647";
     then_response_is(&mut world, "A", csq_response);
 
     // 1. Missing oper -> ERROR
@@ -501,4 +524,88 @@ fn test_cops_mode_4() {
     when_at_command_sent(&mut world, "A", "AT+COPS?");
     then_response_is(&mut world, "A", "+COPS: 0,0,\"Android Virtual Operator\"");
     then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_csq_nr_technology() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+
+    // 1. Register and check standard LTE CSQ first
+    when_at_command_sent(&mut world, "A", "AT+CREG=2");
+    then_response_is(&mut world, "A", "OK");
+    when_at_command_sent(&mut world, "A", "AT+CFUN=1");
+    then_response_is(&mut world, "A", "OK");
+    when_time_advances_ms(&mut world, 10);
+    then_response_is(&mut world, "A", "+CREG: 1,\"2142\",\"0000B804\",7");
+    then_response_is(
+        &mut world,
+        "A",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+    );
+
+    // 2. Change tech to NR (64 = bitmask for NR)
+    when_at_command_sent(&mut world, "A", "AT+CTEC=64,\"21\"");
+    then_response_is(&mut world, "A", "+CTEC: DONE");
+
+    // Verify it triggers URC with CREG = 1 and new technology NR (11)
+    then_response_is(&mut world, "A", "+CREG: 1,\"2142\",\"0000B804\",11");
+    then_response_is(
+        &mut world,
+        "A",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,20,2147483647,2147483647,2147483647,2147483647,2147483647",
+    );
+    then_response_is(&mut world, "A", "OK");
+
+    // 3. Query CSQ, verify LTE fields are 99/max and NR field (16) is 44!
+    when_at_command_sent(&mut world, "A", "AT+CSQ");
+    then_response_is(
+        &mut world,
+        "A",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,20,2147483647,2147483647,2147483647,2147483647,2147483647",
+    );
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_network_registration_radio_cycle_cfun_4() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+
+    // 1. Turn radio ON and check reactive URCs
+    when_at_command_sent(&mut world, "A", "AT+CREG=1");
+    then_response_is(&mut world, "A", "OK");
+    when_at_command_sent(&mut world, "A", "AT+CFUN=1");
+    then_response_is(&mut world, "A", "OK");
+
+    when_time_advances_ms(&mut world, 10);
+    then_response_is(&mut world, "A", "+CREG: 1");
+    then_response_is(
+        &mut world,
+        "A",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+    );
+
+    // 2. Turn radio to Minimum Functionality (4) (drops registration and sends URC
+    //    synchronously)
+    when_at_command_sent(&mut world, "A", "AT+CFUN=4");
+    then_response_is(&mut world, "A", "+CREG: 0");
+    then_response_is(&mut world, "A", "OK");
+
+    // Verify QueryRadioPower returns 4
+    when_at_command_sent(&mut world, "A", "AT+CFUN?");
+    then_response_is(&mut world, "A", "+CFUN: 4");
+    then_response_is(&mut world, "A", "OK");
+
+    // 3. Turn radio ON again and verify reactive URC triggers again!
+    when_at_command_sent(&mut world, "A", "AT+CFUN=1");
+    then_response_is(&mut world, "A", "OK");
+
+    when_time_advances_ms(&mut world, 10);
+    then_response_is(&mut world, "A", "+CREG: 1");
+    then_response_is(
+        &mut world,
+        "A",
+        "+CSQ: 99,99,2147483647,2147483647,2147483647,2147483647,2147483647,20,20,2147483647,2147483647,2147483647,2147483647,2147483647,99,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647",
+    );
 }

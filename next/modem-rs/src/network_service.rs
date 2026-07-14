@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use crate::{
     parser::Command,
-    types::{ExecutionResult, HandledCommand},
+    types::{ExecutionResult, HandledCommand, SignalStrength},
 };
 
 const DUMMY_LAC: &str = "2142";
@@ -67,7 +67,7 @@ impl NetworkService {
             "attach_network called! is_attached: {}, radio_power: {}",
             self.is_attached, self.radio_power
         );
-        if self.is_attached || self.radio_power == 0 {
+        if self.is_attached || self.radio_power == 0 || self.radio_power == 4 {
             return Vec::new();
         }
         self.is_attached = true;
@@ -109,24 +109,34 @@ impl NetworkService {
     }
 
     /// Formats the unsolicited signal quality (CSQ) report according to the
-    /// extended 22-field layout:
+    /// extended 22-field layout.
     ///
-    /// * Field 0: rssi (Received Signal Strength Indicator)
-    /// * Field 1: ber (Bit Error Rate)
-    /// * Field 2..6: LTE signal parameters (unsupported placeholder `i32::MAX`)
-    /// * Field 7: `CSQ_LTE_RSSI_DEFAULT` (N/A / GSM parameter placeholder)
-    /// * Field 8: `CSQ_LTE_RSRP_DEFAULT` (constant representing typical strong
-    ///   signal)
-    /// * Field 9..21: Extended tech signal parameters (unsupported placeholder
-    ///   `i32::MAX`)
+    /// Delegates to the `SignalStrength` struct which encapsulates all signal
+    /// parameters and correctly invalidates measurements that are not
+    /// applicable to the currently active radio access technology
+    /// (`self.act`).
     fn build_csq_response(&self, rssi: u8, ber: u8) -> String {
-        let max = i32::MAX;
-        let lte_rssi = crate::constants::CSQ_LTE_RSSI_DEFAULT;
-        let lte_rsrp = crate::constants::CSQ_LTE_RSRP_DEFAULT;
-        format!(
-            "+CSQ: {rssi},{ber},{max},{max},{max},{max},{max},{lte_rssi},{lte_rsrp},\
-            {max},{max},{max},{max},{max},{max},{max},{max},{max},{max},{max},{max},{max}\r\n"
-        )
+        let mut ss = SignalStrength::default();
+        match self.act {
+            crate::constants::access_technology::GSM
+            | crate::constants::access_technology::WCDMA => {
+                ss.gsm_rssi = rssi as i32;
+                ss.gsm_ber = ber as i32;
+            }
+            crate::constants::access_technology::LTE => {
+                if rssi != crate::constants::CSQ_SIGNAL_UNKNOWN {
+                    ss.lte_rssi = rssi as i32;
+                    ss.lte_rsrp = rssi as i32;
+                }
+            }
+            crate::constants::access_technology::NR => {
+                if rssi != crate::constants::CSQ_SIGNAL_UNKNOWN {
+                    ss.nr_ss_rsrp = rssi as i32;
+                }
+            }
+            _ => {}
+        }
+        ss.to_csq_response()
     }
 
     pub fn set_voice_registration(&mut self, status: RegistrationStatus) -> Option<String> {
@@ -192,6 +202,8 @@ impl NetworkService {
                 if let Some(cereg) = self.format_cereg_urc(self.data_registration) {
                     urcs.push_str(&cereg);
                 }
+                let (rssi, ber) = self.signal_strength;
+                urcs.push_str(&self.build_csq_response(rssi, ber));
                 if urcs.is_empty() { None } else { Some(urcs) }
             } else {
                 None
@@ -227,7 +239,7 @@ impl NetworkService {
         } else {
             format!("+COPS: {}\r\n", self.cops_mode)
         };
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![cops_response, "OK\r\n".to_string()],
             action: None,
         })
@@ -247,7 +259,7 @@ impl NetworkService {
         );
 
         if format.is_some_and(|fmt| fmt > 2) {
-            return ExecutionResult::Handled(HandledCommand::error());
+            return ExecutionResult::Error;
         }
 
         match mode {
@@ -261,16 +273,15 @@ impl NetworkService {
                     responses.extend(self.attach_network());
                 }
                 responses.push("OK\r\n".to_string());
-                ExecutionResult::Handled(HandledCommand { responses, action: None })
+                ExecutionResult::Success(HandledCommand { responses, action: None })
             }
             1 => {
                 if let Some(op_bytes) = oper {
                     let op_str = match std::str::from_utf8(op_bytes) {
                         Ok(s) => s,
-                        Err(_) => return ExecutionResult::Handled(HandledCommand::error()),
+                        Err(_) => return ExecutionResult::Error,
                     };
 
-                    let prev_cops_mode = self.cops_mode;
                     self.cops_mode = 1;
                     if let Some(fmt) = format {
                         self.cops_format = fmt;
@@ -287,9 +298,9 @@ impl NetworkService {
                             responses.extend(self.attach_network());
                         }
                         responses.push("OK\r\n".to_string());
-                        ExecutionResult::Handled(HandledCommand { responses, action: None })
+                        ExecutionResult::Success(HandledCommand { responses, action: None })
                     } else {
-                        self.cops_mode = prev_cops_mode;
+                        self.cops_mode = 0;
                         self.is_attached = false;
                         self.voice_registration = RegistrationStatus::Denied;
                         self.data_registration = RegistrationStatus::Denied;
@@ -303,11 +314,10 @@ impl NetworkService {
                         if let Some(urc) = self.format_cereg_urc(self.data_registration) {
                             responses.push(urc);
                         }
-                        responses.push("ERROR\r\n".to_string());
-                        ExecutionResult::Handled(HandledCommand { responses, action: None })
+                        ExecutionResult::ErrorWithUrc(responses)
                     }
                 } else {
-                    ExecutionResult::Handled(HandledCommand::error())
+                    ExecutionResult::Error
                 }
             }
             2 => {
@@ -331,21 +341,21 @@ impl NetworkService {
                     }
                 }
                 responses.push("OK\r\n".to_string());
-                ExecutionResult::Handled(HandledCommand { responses, action: None })
+                ExecutionResult::Success(HandledCommand { responses, action: None })
             }
             3 => {
                 if let Some(fmt) = format {
                     self.cops_format = fmt;
-                    ExecutionResult::Handled(HandledCommand::ok())
+                    ExecutionResult::Success(HandledCommand::ok())
                 } else {
-                    ExecutionResult::Handled(HandledCommand::error())
+                    ExecutionResult::Error
                 }
             }
             4 => {
                 if let Some(op_bytes) = oper {
                     let op_str = match std::str::from_utf8(op_bytes) {
                         Ok(s) => s,
-                        Err(_) => return ExecutionResult::Handled(HandledCommand::error()),
+                        Err(_) => return ExecutionResult::Error,
                     };
 
                     self.cops_mode = 4;
@@ -369,12 +379,12 @@ impl NetworkService {
                         }
                     }
                     responses.push("OK\r\n".to_string());
-                    ExecutionResult::Handled(HandledCommand { responses, action: None })
+                    ExecutionResult::Success(HandledCommand { responses, action: None })
                 } else {
-                    ExecutionResult::Handled(HandledCommand::error())
+                    ExecutionResult::Error
                 }
             }
-            _ => ExecutionResult::Handled(HandledCommand::error()),
+            _ => ExecutionResult::Error,
         }
     }
 
@@ -420,14 +430,14 @@ impl NetworkService {
     pub fn handle_query_signal_strength(&self) -> ExecutionResult {
         let (rssi, ber) = self.signal_strength;
         let response = self.build_csq_response(rssi, ber);
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![response, "OK\r\n".to_string()],
             action: None,
         })
     }
 
     pub fn handle_query_extended_signal_quality(&self) -> ExecutionResult {
-        ExecutionResult::Handled(HandledCommand::ok())
+        ExecutionResult::Success(HandledCommand::ok())
     }
 
     pub fn handle_query_voice_registration(&self) -> ExecutionResult {
@@ -437,7 +447,7 @@ impl NetworkService {
         } else {
             format!("+CREG: {},{}\r\n", self.voice_unsol_mode, stat)
         };
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![response, "OK\r\n".to_string()],
             action: None,
         })
@@ -458,9 +468,9 @@ impl NetworkService {
                 responses.push(urc);
             }
             responses.push("OK\r\n".to_string());
-            ExecutionResult::Handled(HandledCommand { responses, action: None })
+            ExecutionResult::Success(HandledCommand { responses, action: None })
         } else {
-            ExecutionResult::Handled(HandledCommand::error())
+            ExecutionResult::Error
         }
     }
 
@@ -471,7 +481,7 @@ impl NetworkService {
         } else {
             format!("+CGREG: {},{}\r\n", self.data_unsol_mode, stat)
         };
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![response, "OK\r\n".to_string()],
             action: None,
         })
@@ -488,9 +498,9 @@ impl NetworkService {
                 responses.push(urc);
             }
             responses.push("OK\r\n".to_string());
-            ExecutionResult::Handled(HandledCommand { responses, action: None })
+            ExecutionResult::Success(HandledCommand { responses, action: None })
         } else {
-            ExecutionResult::Handled(HandledCommand::error())
+            ExecutionResult::Error
         }
     }
 
@@ -501,7 +511,7 @@ impl NetworkService {
         } else {
             format!("+CEREG: {},{}\r\n", self.lte_unsol_mode, stat)
         };
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![response, "OK\r\n".to_string()],
             action: None,
         })
@@ -518,16 +528,16 @@ impl NetworkService {
                 responses.push(urc);
             }
             responses.push("OK\r\n".to_string());
-            ExecutionResult::Handled(HandledCommand { responses, action: None })
+            ExecutionResult::Success(HandledCommand { responses, action: None })
         } else {
-            ExecutionResult::Handled(HandledCommand::error())
+            ExecutionResult::Error
         }
     }
 
     pub fn handle_query_current_ctec(&self) -> ExecutionResult {
         let response =
             format!("+CTEC: {},{:X}\r\n", self.current_network_mode, self.preferred_network_mode);
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![response, "OK\r\n".to_string()],
             action: None,
         })
@@ -537,7 +547,7 @@ impl NetworkService {
         let tech_strs: Vec<String> =
             crate::constants::SUPPORTED_CTEC_INDEXES.iter().map(|t| t.to_string()).collect();
         let response = format!("+CTEC: {}\r\n", tech_strs.join(","));
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![response, "OK\r\n".to_string()],
             action: None,
         })
@@ -546,7 +556,7 @@ impl NetworkService {
     pub fn handle_set_ctec(&mut self, current: u8, preferred: &[u8]) -> ExecutionResult {
         let preferred_str = match std::str::from_utf8(preferred) {
             Ok(s) => s.trim(),
-            Err(_) => return ExecutionResult::Handled(HandledCommand::error()),
+            Err(_) => return ExecutionResult::Error,
         };
         let preferred_clean = preferred_str.trim_matches('"').trim();
         // Strip hex prefix "0x" or "0X" if present
@@ -557,7 +567,7 @@ impl NetworkService {
 
         let preferred_mask = match u32::from_str_radix(preferred_clean, 16) {
             Ok(val) => val,
-            Err(_) => return ExecutionResult::Handled(HandledCommand::error()),
+            Err(_) => return ExecutionResult::Error,
         };
 
         // Validate allowed technologies mask
@@ -568,12 +578,12 @@ impl NetworkService {
         // Validate current tech is supported (current is a mask, e.g. 32 for LTE)
         let current_u32 = current as u32;
         if current_u32.count_ones() != 1 || (current_u32 & !allowed_mask) != 0 {
-            return ExecutionResult::Handled(HandledCommand::error());
+            return ExecutionResult::Error;
         }
 
         // Validate preferred mask only contains supported technologies
         if (preferred_mask & !allowed_mask) != 0 {
-            return ExecutionResult::Handled(HandledCommand::error());
+            return ExecutionResult::Error;
         }
 
         info!("handle_set_ctec: current={}, preferred_mask={:#X}", current, preferred_mask);
@@ -603,15 +613,17 @@ impl NetworkService {
             if let Some(cereg) = self.format_cereg_urc(self.data_registration) {
                 responses.push(cereg);
             }
+            let (rssi, ber) = self.signal_strength;
+            responses.push(self.build_csq_response(rssi, ber));
         }
         responses.push("OK\r\n".to_string());
 
-        ExecutionResult::Handled(HandledCommand { responses, action: None })
+        ExecutionResult::Success(HandledCommand { responses, action: None })
     }
 
     pub fn handle_query_radio_power(&self) -> ExecutionResult {
         let response = format!("+CFUN: {}\r\n", self.radio_power);
-        ExecutionResult::Handled(HandledCommand {
+        ExecutionResult::Success(HandledCommand {
             responses: vec![response, "OK\r\n".to_string()],
             action: None,
         })
@@ -622,8 +634,8 @@ impl NetworkService {
         power: u8,
         enable_unsolicited_urcs: bool,
     ) -> ExecutionResult {
-        if power > 1 {
-            return ExecutionResult::Handled(HandledCommand::error());
+        if power != 0 && power != 1 && power != 4 {
+            return ExecutionResult::Error;
         }
 
         let old_power = self.radio_power;
@@ -631,7 +643,10 @@ impl NetworkService {
 
         let mut responses = Vec::new();
 
-        if old_power != power && power == 0 {
+        let was_on = old_power == 1;
+        let is_on = self.radio_power == 1;
+
+        if was_on && !is_on {
             self.is_attached = false;
             self.voice_registration = RegistrationStatus::NotRegistered;
             self.data_registration = RegistrationStatus::NotRegistered;
@@ -650,7 +665,7 @@ impl NetworkService {
         }
 
         responses.push("OK\r\n".to_string());
-        ExecutionResult::Handled(HandledCommand { responses, action: None })
+        ExecutionResult::Success(HandledCommand { responses, action: None })
     }
 
     pub fn execute(&mut self, command: &Command, enable_unsolicited_urcs: bool) -> ExecutionResult {
