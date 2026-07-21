@@ -215,6 +215,7 @@ async fn setup_grpc_listener(
     ap_client: ap_actor::ApClient,
     cell_client: cell_actor::CellClient,
     nfc_client: nfc_actor::NfcClient,
+    wifi_client: wifi_actor::WifiClient,
     version: String,
     frontend_stats: Arc<netsim_model::FrontendStats>,
 ) -> Result<(std::net::SocketAddr, grpcio::Server), RunResult> {
@@ -233,6 +234,7 @@ async fn setup_grpc_listener(
         ap_client,
         cell_client,
         nfc_client,
+        wifi_client,
         packet_streamer_service,
         version,
         frontend_stats,
@@ -526,7 +528,8 @@ impl NetsimDaemon {
 
         // Setup NFC Server
         let (nfc_runner, nfc_client) = nfc_actor::new();
-        let mut nfc_actor_state = nfc_actor::NfcActor::new(device_client.clone());
+        let mut nfc_actor_state =
+            nfc_actor::NfcActor::new(device_client.clone(), nfc_client.stats.clone());
         nfc_actor_state.start_casimir();
 
         // gRPC port is determined after the listener starts.
@@ -545,6 +548,7 @@ impl NetsimDaemon {
             ap_client.clone(),
             cell_client.clone(),
             nfc_client.clone(),
+            wifi_client.clone(),
             get_version(),
             frontend_stats.clone(),
         )
