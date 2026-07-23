@@ -3,6 +3,7 @@
 
 use std::{str, time::Duration};
 
+use netsim_model::Quirks;
 use nom::IResult;
 
 pub trait Parsable<'a>: Sized {
@@ -225,7 +226,7 @@ impl CmeError {
 }
 
 /// Contains all the results of a successfully executed command.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct HandledCommand {
     /// The immediate response to send back to the client (e.g., "OK\r\n").
     pub responses: Vec<String>,
@@ -286,6 +287,7 @@ pub struct ModemInfo {
     pub connections: Vec<String>, // Placeholder for actual connection info
     pub ringing: bool,
     pub sms_count: usize,
+    pub quirks: Quirks,
 }
 
 /// Represents the signal strength parameters for all supported tech layout (22
