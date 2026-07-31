@@ -18,7 +18,7 @@ use crate::{
     metrics::{Metrics, MetricsSnapshot},
     modem::{ModemEffect, ModemEvent, ModemImpl},
     time::{Clock, SystemClock},
-    types::{AT_OK, CommandAction, HostEvent, ModemError, ModemId, ModemSink},
+    types::{CommandAction, HostEvent, ModemError, ModemId, ModemSink},
 };
 
 #[derive(Debug)]
@@ -143,9 +143,12 @@ impl ModemNetworkSimulator {
         &mut self,
         id: ModemId,
         sink: ModemSink,
+        sim_profile: Option<String>,
         sim_type: Option<i32>,
         quirks: Quirks,
     ) -> Result<(), ModemError> {
+        // TODO(b/540029089): Support XML SIM profile in modem-rs
+        let _ = sim_profile;
         self.new_modem_with_profile(id, sink, None, sim_type, quirks)
     }
 
@@ -290,7 +293,6 @@ impl ModemNetworkSimulator {
                 }
 
                 effects.extend(self.initiate_call(id, &phone_number));
-                effects.push((id, ModemEffect::Response(AT_OK.to_vec())));
             }
             CommandAction::SwapCalls(active_peer, held_peer) => {
                 if let Some(modem) = self.modems.get_mut(&active_peer) {
@@ -303,7 +305,6 @@ impl ModemNetworkSimulator {
             CommandAction::InitiateRemoteCall(phone_number) => {
                 events.push(NetworkEvent::NewConnection { id, destination: phone_number.clone() });
                 effects.extend(self.initiate_call(id, &phone_number));
-                effects.push((id, ModemEffect::Response(AT_OK.to_vec())));
             }
             CommandAction::AnswerCall(answered_modem_id) => {
                 self.metrics.calls_answered.fetch_add(1, AtomicOrdering::Relaxed);
@@ -641,7 +642,7 @@ mod tests {
 
         let modem_id: ModemId = 1;
         let (mut modem_handler, sink) = MockModemHandler::new(false);
-        simulator.new_modem(modem_id, sink, None, Quirks::default()).unwrap();
+        simulator.new_modem(modem_id, sink, None, None, Quirks::default()).unwrap();
 
         // 1. Schedule an event 100ms in the future.
         let event_duration = Duration::from_millis(100);
@@ -680,8 +681,8 @@ mod tests {
         let (_, sink1) = MockModemHandler::new(false);
         let (_, sink2) = MockModemHandler::new(false);
 
-        simulator.new_modem(id, sink1, None, Quirks::default()).unwrap();
-        let res = simulator.new_modem(id, sink2, None, Quirks::default());
+        simulator.new_modem(id, sink1, None, None, Quirks::default()).unwrap();
+        let res = simulator.new_modem(id, sink2, None, None, Quirks::default());
         assert!(res.is_err());
         let err = res.unwrap_err();
         assert!(matches!(err, ModemError::DuplicateModemId(1)));
@@ -694,7 +695,7 @@ mod tests {
         let mut simulator = ModemNetworkSimulator::new_with_clock(clock.clone(), tx);
         let id = 1;
         let (_, sink) = MockModemHandler::new(false);
-        simulator.new_modem(id, sink, None, Quirks::default()).unwrap();
+        simulator.new_modem(id, sink, None, None, Quirks::default()).unwrap();
 
         // Schedule an event
         simulator.schedule_event(id, Duration::from_millis(10), ModemEvent::TestEvent);
@@ -716,8 +717,8 @@ mod tests {
         let mut simulator = ModemNetworkSimulator::new(tx);
         let (_, sink1) = MockModemHandler::new(false);
         let (_, sink2) = MockModemHandler::new(false);
-        simulator.new_modem(1, sink1, None, Quirks::default()).unwrap();
-        simulator.new_modem(2, sink2, None, Quirks::default()).unwrap();
+        simulator.new_modem(1, sink1, None, None, Quirks::default()).unwrap();
+        simulator.new_modem(2, sink2, None, None, Quirks::default()).unwrap();
 
         let ids = simulator.get_modem_ids();
         assert_eq!(ids.len(), 2);
@@ -736,7 +737,7 @@ mod tests {
         // 1. Add modem
         let chip_id = 99;
         let (mut handler, sink) = MockModemHandler::new(false);
-        let res = interface.add_modem(chip_id, sink, None, Quirks::default());
+        let res = interface.add_modem(chip_id, sink, None, None, Quirks::default());
         assert!(res.is_ok());
 
         // 2. Get modem info
@@ -752,6 +753,7 @@ mod tests {
 
         let response = handler.wait_for_response();
         assert_eq!(response, b"OK\r\n");
+        assert_eq!(handler.try_get_response(), None);
 
         // 4. Perform action
         let action =
@@ -772,5 +774,21 @@ mod tests {
 
         let res = interface.get_modem_info(chip_id);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_initiate_call_send_data_returns_ok() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut simulator = ModemNetworkSimulator::new(tx);
+        let interface: &mut dyn ModemNetworkInterface = &mut simulator;
+
+        let chip_id = 1;
+        let (mut handler, sink) = MockModemHandler::new(false);
+        interface.add_modem(chip_id, sink, None, None, Quirks::default()).unwrap();
+
+        interface.send_data(chip_id, b"ATD12345;\r\n").unwrap();
+        let response = handler.wait_for_response();
+        assert_eq!(response, b"OK\r\n");
+        assert_eq!(handler.try_get_response(), None);
     }
 }
