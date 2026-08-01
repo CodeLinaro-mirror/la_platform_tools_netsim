@@ -3,7 +3,7 @@
 
 use std::{str, time::Duration};
 
-use netsim_model::Quirks;
+use netsim_model::{Call, Quirks, RegistrationStatus};
 use nom::IResult;
 
 use crate::{
@@ -61,6 +61,7 @@ use std::fmt;
 pub enum ModemError {
     DuplicateModemId(ModemId),
     NotFound,
+    InvalidConfig(String),
 }
 
 impl std::error::Error for ModemError {}
@@ -70,6 +71,7 @@ impl fmt::Display for ModemError {
         match self {
             ModemError::DuplicateModemId(id) => write!(f, "Duplicate modem ID: {id}"),
             ModemError::NotFound => write!(f, "Modem network not found"),
+            ModemError::InvalidConfig(msg) => write!(f, "Invalid configuration: {msg}"),
         }
     }
 }
@@ -406,10 +408,14 @@ pub enum HostEvent {
 #[derive(Debug, Clone, Default)]
 pub struct ModemInfo {
     pub id: u32,
-    pub connections: Vec<String>, // Placeholder for actual connection info
+    pub calls: Vec<Call>,
     pub ringing: bool,
-    pub sms_count: usize,
+    pub sms_count: u32,
     pub quirks: Quirks,
+    pub rssi: u32,
+    pub ber: u32,
+    pub voice_registration: RegistrationStatus,
+    pub data_registration: RegistrationStatus,
 }
 
 /// Represents the signal strength parameters for all supported tech layout (22
