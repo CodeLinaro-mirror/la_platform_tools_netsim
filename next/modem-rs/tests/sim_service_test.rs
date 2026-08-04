@@ -862,7 +862,7 @@ fn test_cgla_validation_errors() {
 
     // Too short APDU (less than 4 bytes)
     when_at_command_sent(&mut world, "A", "AT+CGLA=0,4,\"0070\"");
-    then_response_is(&mut world, "A", "+CGLA: 4,6F00");
+    then_response_is(&mut world, "A", "+CGLA: 4,6700");
     then_response_is(&mut world, "A", "OK");
 
     // Invalid hex data
@@ -1301,4 +1301,106 @@ fn test_cgla_invalid_file_and_channel_handling() {
     when_at_command_sent(&mut world, "A", "AT+CGLA=0,16,\"00A4000402FFFF0C\"");
     then_response_is(&mut world, "A", "+CGLA: 4,6A82");
     then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_csim_select_and_unhandled_ins() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+
+    // 1. SELECT command via CSIM returns success
+    when_at_command_sent(&mut world, "A", "AT+CSIM=14,\"00A40004022FE2\"");
+    then_response_is(&mut world, "A", "+CSIM: 4,9000");
+    then_response_is(&mut world, "A", "OK");
+
+    // 2. Unhandled INS via CSIM returns SW_INCORRECT_PARAMS (6A86) as baseline
+    when_at_command_sent(&mut world, "A", "AT+CSIM=10,\"00FE000000\"");
+    then_response_is(&mut world, "A", "+CSIM: 4,6A86");
+    then_response_is(&mut world, "A", "OK");
+
+    // 3. APDU with mismatched Lc length via CSIM returns SW_WRONG_LENGTH (6700)
+    when_at_command_sent(&mut world, "A", "AT+CSIM=14,\"00A400040A1122\"");
+    then_response_is(&mut world, "A", "+CSIM: 4,6700");
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_csim_invalid_channel_rejection() {
+    let mut world = World::new();
+    given_modem_with_sim_type(&mut world, "A", 1);
+
+    // 1. Send command with CLA 40 (Format 2, channel 4) -> out of bounds (max 3
+    //    supported)
+    // Expect SW_CLASS_NOT_SUPPORTED (6E00)
+    when_at_command_sent(&mut world, "A", "AT+CSIM=10,\"40B0000005\"");
+    then_response_is(&mut world, "A", "+CSIM: 4,6E00");
+    then_response_is(&mut world, "A", "OK");
+
+    // 2. Send command with CLA 01 (Format 1, channel 1) which is closed
+    // Expect SW_CLASS_NOT_SUPPORTED (6E00)
+    when_at_command_sent(&mut world, "A", "AT+CSIM=10,\"01B0000005\"");
+    then_response_is(&mut world, "A", "+CSIM: 4,6E00");
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_lenient_cla_rejection() {
+    let mut world = World::new();
+    given_modem_with_sim_type(&mut world, "A", 1);
+
+    // 1. Open channel 1
+    when_at_command_sent(&mut world, "A", "AT+CGLA=0,10,\"0070000001\"");
+    then_response_is(&mut world, "A", "+CGLA: 6,019000");
+    then_response_is(&mut world, "A", "OK");
+
+    // 2. Open channel 2
+    when_at_command_sent(&mut world, "A", "AT+CGLA=0,10,\"0070000001\"");
+    then_response_is(&mut world, "A", "+CGLA: 6,029000");
+    then_response_is(&mut world, "A", "OK");
+
+    // 3. Transmit on channel 1 with APDU specifying channel 2 (CLA 02)
+    when_at_command_sent(&mut world, "A", "AT+CGLA=1,10,\"02F2000000\"");
+    then_response_is(&mut world, "A", "+CGLA: 4,6E00");
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_get_eid_and_atr() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+
+    // EID from default profile (iccprofile_for_sim0.xml)
+    // <EID>89049032000001000000000254806852</EID>
+    when_at_command_sent(&mut world, "A", "AT+CEID");
+    then_response_is(&mut world, "A", "+CEID: 89049032000001000000000254806852");
+    then_response_is(&mut world, "A", "OK");
+
+    // ATR from default profile (iccprofile_for_sim0.xml)
+    // <ATR>3F979580BFFE8210428031A073BE211797</ATR>
+    when_at_command_sent(&mut world, "A", "AT+CATR");
+    then_response_is(&mut world, "A", "+CATR: 3F979580BFFE8210428031A073BE211797");
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_get_eid_and_atr_not_found() {
+    let mut world = World::new();
+    given_modem_with_sim_profile(&mut world, "A");
+
+    // Default CMEE is 0 (disable), so it should return generic "ERROR"
+    when_at_command_sent(&mut world, "A", "AT+CEID");
+    then_response_is(&mut world, "A", "ERROR");
+
+    when_at_command_sent(&mut world, "A", "AT+CATR");
+    then_response_is(&mut world, "A", "ERROR");
+
+    // Enable CMEE=1 (numeric error), should return "+CME ERROR: 22" (NotFound)
+    when_at_command_sent(&mut world, "A", "AT+CMEE=1");
+    then_response_is(&mut world, "A", "OK");
+
+    when_at_command_sent(&mut world, "A", "AT+CEID");
+    then_response_is(&mut world, "A", "+CME ERROR: 22");
+
+    when_at_command_sent(&mut world, "A", "AT+CATR");
+    then_response_is(&mut world, "A", "+CME ERROR: 22");
 }

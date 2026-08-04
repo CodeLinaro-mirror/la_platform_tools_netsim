@@ -22,6 +22,8 @@ pub struct SimProfile {
     pub stk: Stk,
     pub sim_io: SimIo,
     pub enable_unsolicited_urcs: Option<bool>,
+    pub eid: Option<String>,
+    pub atr: Option<String>,
     #[serde(default)]
     pub adfs: Vec<ApplicationDedicatedFile>,
 }
@@ -130,9 +132,9 @@ impl ElementaryFile {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct ApduMapping {
-    pub cmd: String,
+    pub cmd: crate::apdu::ParsedApdu<'static>,
     pub response: String,
 }
 
