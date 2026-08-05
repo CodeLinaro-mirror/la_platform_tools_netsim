@@ -11,7 +11,10 @@ use crate::{
     config::{DedicatedFile, ElementaryFile, FileSystem, SimFile, SimProfile},
     constants::*,
     parser::{ApduData, PinString, QuotedString, parse_raw_data},
-    types::{CmeError, DEFAULT_PIN, ExecutionResult, Parsable},
+    types::{
+        CdmaRoamingPreference, CdmaSubscriptionSource, CmeError, DEFAULT_PIN, ExecutionResult,
+        FacilityLockMode, Parsable,
+    },
 };
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -56,13 +59,13 @@ pub enum SimCommand<'a> {
     QueryPinRetriesSpic,
     /// 3GPP2 C.S0023: Set CDMA subscription source
     #[command(tag = "AT+CCSS=")]
-    SetCdmaSubscriptionSource(u8),
+    SetCdmaSubscriptionSource(CdmaSubscriptionSource),
     /// 3GPP2 C.S0023: Query CDMA subscription source
     #[command(tag = "AT+CCSS?")]
     QueryCdmaSubscriptionSource,
     /// 3GPP2 C.S0023: Set CDMA roaming preference
     #[command(tag = "AT+WRMP=")]
-    SetCdmaRoamingPreference(u8),
+    SetCdmaRoamingPreference(CdmaRoamingPreference),
     /// 3GPP2 C.S0023: Query CDMA roaming preference
     #[command(tag = "AT+WRMP?")]
     QueryCdmaRoamingPreference,
@@ -121,9 +124,6 @@ const RESP_REFERENCED_DATA_NOT_FOUND: SimResponse =
 
 const P2_INVALID_SELECT: u8 = 0xF0;
 
-const MANAGE_CHANNEL_ACTION_OPEN: u8 = 0x00;
-const MANAGE_CHANNEL_ACTION_CLOSE: u8 = 0x80;
-
 // APDU Status Words (SW)
 
 // Hex Data Templates
@@ -157,8 +157,8 @@ pub enum SimResponse {
     CloseLogicalChannel,
     GenericLogicalChannelAccess(String),
     GenericSimAccess(String),
-    CdmaSubscriptionSource(u8),
-    CdmaRoamingPreference(u8),
+    CdmaSubscriptionSource(CdmaSubscriptionSource),
+    CdmaRoamingPreference(CdmaRoamingPreference),
     SimAuthentication(String),
     FacilityLockStatus(u8),
     PinRetriesSpic(u32),
@@ -228,8 +228,9 @@ pub struct SimService {
     logical_channels: [bool; 4],
     selected_aids: [Option<String>; 4],
     selected_files: [Option<u16>; 4],
-    cdma_subscription_source: u8,
-    cdma_roaming_preference: u8,
+    response_buffer: [Vec<u8>; 4],
+    cdma_subscription_source: CdmaSubscriptionSource,
+    cdma_roaming_preference: CdmaRoamingPreference,
     adfs: Vec<crate::config::ApplicationDedicatedFile>,
     eid: Option<String>,
     atr: Option<String>,
@@ -290,8 +291,9 @@ impl SimService {
             logical_channels: [true, false, false, false],
             selected_aids: [None, None, None, None],
             selected_files: [None; 4],
-            cdma_subscription_source: 0,
-            cdma_roaming_preference: 0,
+            response_buffer: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            cdma_subscription_source: CdmaSubscriptionSource::default(),
+            cdma_roaming_preference: CdmaRoamingPreference::default(),
             adfs: profile.adfs.clone(),
             eid: profile.eid.clone(),
             atr: profile.atr.clone(),
@@ -379,17 +381,35 @@ impl SimService {
 
     fn lookup_cgla(
         &self,
-        aid: &str,
+        active_aid: &str,
         file_id: Option<u16>,
         apdu: &apdu::ParsedApdu<'_>,
     ) -> Option<String> {
+        let is_select_aid = apdu.ins == apdu::Instruction::Select && apdu.p1 == 0x04;
+
+        let aid =
+            if is_select_aid { hex::encode_upper(apdu.data()) } else { active_aid.to_string() };
+
         let adf = self.adfs.iter().find(|am| am.aid == aid)?;
 
-        if let Some(fid) = file_id
+        if !is_select_aid
+            && let Some(fid) = file_id
             && let Some(file_mock) = adf.files.iter().find(|f| f.id == fid)
             && let Some(m) = file_mock.cgla.iter().find(|m| m.cmd.matches(apdu))
         {
             return Some(m.response.to_string());
+        }
+
+        if apdu.ins == apdu::Instruction::Select
+            && (apdu.p1 == 0x00 || apdu.p1 == 0x08)
+            && apdu.data().len() >= 2
+        {
+            let target_fid = ((apdu.data()[0] as u16) << 8) | (apdu.data()[1] as u16);
+            if let Some(file_mock) = adf.files.iter().find(|f| f.id == target_fid)
+                && let Some(m) = file_mock.cgla.iter().find(|m| m.cmd.matches(apdu))
+            {
+                return Some(m.response.to_string());
+            }
         }
 
         adf.cgla.iter().find(|m| m.cmd.matches(apdu)).map(|m| m.response.to_string())
@@ -422,6 +442,68 @@ impl SimService {
         let encoded = encode_msisdn_str(msisdn);
         if let Some(ef) = find_ef_mut(&mut self.fs.master_file, EF_MSISDN_ID) {
             ef.data = encoded;
+        }
+    }
+
+    fn select_sim_file(&mut self, idx: usize, apdu: &apdu::ParsedApdu<'_>) -> Result<(), u16> {
+        let Ok(p1) = apdu::SelectP1::try_from(apdu.p1) else {
+            return Err(SW_INCORRECT_PARAMS);
+        };
+        match p1 {
+            apdu::SelectP1::ByDfName => {
+                if apdu.data().is_empty() {
+                    return Err(SW_FILE_NOT_FOUND);
+                }
+                let aid_upper = hex::encode_upper(apdu.data());
+                if self.adfs.iter().any(|am| am.aid == aid_upper) {
+                    self.selected_aids[idx] = Some(aid_upper);
+                    self.selected_files[idx] = None;
+                    Ok(())
+                } else {
+                    Err(SW_FILE_NOT_FOUND)
+                }
+            }
+            apdu::SelectP1::ByFid | apdu::SelectP1::ByPathFromMf => {
+                if apdu.data().len() != 2 {
+                    return Err(SW_WRONG_LENGTH);
+                }
+                let fid = ((apdu.data()[0] as u16) << 8) | (apdu.data()[1] as u16);
+                let is_file_in_active_adf = if let Some(active_aid) = &self.selected_aids[idx]
+                    && let Some(adf) = self.adfs.iter().find(|a| a.aid == *active_aid)
+                {
+                    let in_overrides = adf.files.iter().any(|f| f.id == fid);
+                    let in_fs_subtree =
+                        if let Some(adf_df) = find_df(&self.fs.master_file, ADF_DEFAULT_FILE_ID) {
+                            find_ef(adf_df, fid).is_some() || find_df(adf_df, fid).is_some()
+                        } else {
+                            false
+                        };
+                    in_overrides || in_fs_subtree
+                } else {
+                    false
+                };
+                if find_ef(&self.fs.master_file, fid).is_some()
+                    || find_df(&self.fs.master_file, fid).is_some()
+                    || is_file_in_active_adf
+                    || matches!(
+                        fid,
+                        EF_ICCID_ID
+                            | EF_IMSI_ID
+                            | EF_MSISDN_ID
+                            | EF_FPLMN_ID
+                            | EF_MBDN_ID
+                            | EF_AD_ID
+                    )
+                {
+                    self.selected_files[idx] = Some(fid);
+                    if !is_file_in_active_adf {
+                        self.selected_aids[idx] = None;
+                    }
+                    Ok(())
+                } else {
+                    Err(SW_FILE_NOT_FOUND)
+                }
+            }
         }
     }
 
@@ -596,29 +678,36 @@ impl SimService {
                 Ok(())
             } else if command == apdu::Instruction::UpdateRecord {
                 // UPDATE RECORD
-                let Ok(new_bytes) = hex::decode(hex_str) else {
-                    return Err(RESP_INCORRECT_PARAMS);
-                };
-                if let Some(rec_len) = ef.record_len
-                    && rec_len > 0
-                {
-                    if p1 == 0 {
+                if let Ok(mode) = apdu::RecordMode::try_from(p2) {
+                    if mode != apdu::RecordMode::AbsoluteMode {
                         return Err(RESP_INCORRECT_PARAMS);
                     }
-                    if new_bytes.len() != rec_len {
-                        return Err(RESP_WRONG_LENGTH);
+                    let Ok(new_bytes) = hex::decode(hex_str) else {
+                        return Err(RESP_INCORRECT_PARAMS);
+                    };
+                    if let Some(rec_len) = ef.record_len
+                        && rec_len > 0
+                    {
+                        if p1 == 0 {
+                            return Err(RESP_INCORRECT_PARAMS);
+                        }
+                        if new_bytes.len() != rec_len {
+                            return Err(RESP_WRONG_LENGTH);
+                        }
+                        let record_num = p1 as usize;
+                        let start = (record_num - 1) * rec_len;
+                        let end = start + rec_len;
+                        if end > ef.data.len() {
+                            return Err(RESP_REFERENCED_DATA_NOT_FOUND);
+                        }
+                        ef.data[start..end].copy_from_slice(&new_bytes);
+                        return Ok(());
                     }
-                    let record_num = p1 as usize;
-                    let start = (record_num - 1) * rec_len;
-                    let end = start + rec_len;
-                    if end > ef.data.len() {
-                        return Err(RESP_REFERENCED_DATA_NOT_FOUND);
-                    }
-                    ef.data[start..end].copy_from_slice(&new_bytes);
-                    return Ok(());
+                    ef.data = new_bytes;
+                    Ok(())
+                } else {
+                    Err(RESP_INCORRECT_PARAMS)
                 }
-                ef.data = new_bytes;
-                Ok(())
             } else {
                 Err(RESP_INCORRECT_PARAMS)
             }
@@ -657,25 +746,36 @@ impl SimService {
         }
     }
 
-    fn read_record_from_fs(&self, file_id: u16, record_num: u8) -> Result<String, SimResponse> {
-        if let Some(ef) = find_ef(&self.fs.master_file, file_id) {
-            if let Some(rec_len) = ef.record_len
-                && rec_len > 0
-            {
-                let record_num = record_num as usize;
-                if record_num > 0 {
-                    let start = (record_num - 1) * rec_len;
-                    let end = start + rec_len;
-                    if end <= ef.data.len() {
-                        return Ok(hex::encode_upper(&ef.data[start..end]));
+    fn read_record_from_fs(
+        &self,
+        file_id: u16,
+        record_num: u8,
+        p2: u8,
+    ) -> Result<String, SimResponse> {
+        if let Ok(mode) = apdu::RecordMode::try_from(p2) {
+            if mode != apdu::RecordMode::AbsoluteMode {
+                return Err(RESP_INCORRECT_PARAMS);
+            }
+            if let Some(ef) = find_ef(&self.fs.master_file, file_id) {
+                if let Some(rec_len) = ef.record_len
+                    && rec_len > 0
+                {
+                    let record_num = record_num as usize;
+                    if record_num > 0 {
+                        let start = (record_num - 1) * rec_len;
+                        let end = start + rec_len;
+                        if end <= ef.data.len() {
+                            return Ok(hex::encode_upper(&ef.data[start..end]));
+                        }
                     }
+                    return Err(RESP_REFERENCED_DATA_NOT_FOUND);
                 }
                 Err(RESP_REFERENCED_DATA_NOT_FOUND)
             } else {
                 Err(RESP_FILE_NOT_FOUND)
             }
         } else {
-            Err(RESP_FILE_NOT_FOUND)
+            Err(RESP_INCORRECT_PARAMS)
         }
     }
 
@@ -714,7 +814,7 @@ impl SimService {
                 Err(err_resp) => return Ok(Some(err_resp)),
             }
         } else if ins == apdu::Instruction::ReadRecord {
-            match self.read_record_from_fs(file_id, p1) {
+            match self.read_record_from_fs(file_id, p1, p2) {
                 Ok(record_hex) => {
                     return Ok(Some(SimResponse::RestrictedSimAccess {
                         sw: SW_SUCCESS,
@@ -790,15 +890,11 @@ impl SimService {
             return format_sim_payload_status(SW_CLASS_NOT_SUPPORTED);
         }
 
-        // 1. Update state based on APDU instruction (like SELECT)
-        if apdu.ins == apdu::Instruction::Select {
-            if matches!(apdu.p1, 0x00 | 0x01 | 0x02 | 0x08) && apdu.data().len() >= 2 {
-                let fid = ((apdu.data()[0] as u16) << 8) | (apdu.data()[1] as u16);
-                self.selected_files[idx] = Some(fid);
-            } else if apdu.p1 == 0x04 && !apdu.data().is_empty() {
-                self.selected_aids[idx] = Some(hex::encode_upper(apdu.data()));
-                self.selected_files[idx] = None;
-            }
+        let active_aid = self.selected_aids[idx].as_deref();
+        let selected_fid = self.selected_files[idx];
+
+        if apdu.ins != apdu::Instruction::GetResponse {
+            self.response_buffer[idx].clear();
         }
 
         // 2. Immediate validation check for invalid SELECT P2 parameter
@@ -807,14 +903,47 @@ impl SimService {
         }
 
         // 3. Honor explicit APDU mappings defined in the XML profile
-        let active_aid = self.selected_aids[idx].as_deref().unwrap_or("");
-        let selected_fid = self.selected_files[idx];
-
         let profile_response = match access_type {
-            SimAccessType::Cgla => self.lookup_cgla(active_aid, selected_fid, apdu),
+            SimAccessType::Cgla => self.lookup_cgla(active_aid.unwrap_or(""), selected_fid, apdu),
             SimAccessType::Csim => self.lookup_csim(apdu),
         };
         if let Some(resp) = profile_response {
+            if apdu.ins == apdu::Instruction::Select {
+                if let Some(sw) = get_status_word_from_payload(&resp)
+                    && !is_error_sw(sw)
+                {
+                    // Ignore any error because the explicit XML profile
+                    // mapping is authoritative
+                    let _ = self.select_sim_file(idx, apdu);
+                }
+            } else if apdu.ins == apdu::Instruction::ManageChannel
+                && let Some(sw) = get_status_word_from_payload(&resp)
+                && sw == SW_SUCCESS
+                && let Ok(action) = apdu::ManageChannelAction::try_from(apdu.p1)
+            {
+                match action {
+                    apdu::ManageChannelAction::Open => {
+                        if let Some(channel_idx) = get_channel_idx_from_open_response(&resp)
+                            && channel_idx < self.logical_channels.len()
+                        {
+                            self.logical_channels[channel_idx] = true;
+                            self.selected_files[channel_idx] = Some(MF_FILE_ID);
+                            if access_type == SimAccessType::Csim {
+                                self.selected_aids[channel_idx] = Some("CSIM".to_string());
+                            }
+                        }
+                    }
+                    apdu::ManageChannelAction::Close => {
+                        let target_idx = if apdu.p2 == 0 { idx } else { apdu.p2 as usize };
+                        if target_idx != 0 && target_idx < self.logical_channels.len() {
+                            self.logical_channels[target_idx] = false;
+                            self.selected_aids[target_idx] = None;
+                            self.selected_files[target_idx] = None;
+                            self.response_buffer[target_idx].clear();
+                        }
+                    }
+                }
+            }
             return resp;
         }
 
@@ -840,7 +969,7 @@ impl SimService {
             }
             apdu::Instruction::ReadRecord => {
                 if let Some(fid) = selected_fid {
-                    match self.read_record_from_fs(fid, apdu.p1) {
+                    match self.read_record_from_fs(fid, apdu.p1, apdu.p2) {
                         Ok(record_hex) => Some(format_sim_payload_data(&record_hex, SW_SUCCESS)),
                         Err(SimResponse::RestrictedSimAccess { sw, .. }) => {
                             Some(format_sim_payload_status(sw))
@@ -899,54 +1028,70 @@ impl SimService {
             Some(resp) => resp,
             None => match apdu.ins {
                 apdu::Instruction::Select => {
-                    if let Some(fid) = selected_fid
-                        && (find_ef(&self.fs.master_file, fid).is_some()
-                            || find_df(&self.fs.master_file, fid).is_some()
-                            || matches!(
-                                fid,
-                                EF_ICCID_ID
-                                    | EF_IMSI_ID
-                                    | EF_MSISDN_ID
-                                    | EF_FPLMN_ID
-                                    | EF_MBDN_ID
-                                    | EF_AD_ID
-                            ))
-                    {
-                        format_sim_payload_status(SW_SUCCESS)
+                    if let Ok(p2) = apdu::SelectP2::try_from(apdu.p2) {
+                        if p2 == apdu::SelectP2::ReturnProprietary {
+                            return format_sim_payload_status(SW_INCORRECT_PARAMS);
+                        }
+                        match self.select_sim_file(idx, apdu) {
+                            Ok(()) => {
+                                if p2 == apdu::SelectP2::ReturnFcp {
+                                    let fid =
+                                        self.selected_files[idx].unwrap_or(ADF_DEFAULT_FILE_ID);
+                                    let fcp_hex =
+                                        generate_df_fcp(fid, self.selected_aids[idx].as_deref());
+                                    if let Ok(fcp_bytes) = hex::decode(&fcp_hex) {
+                                        let len = fcp_bytes.len();
+                                        self.response_buffer[idx] = fcp_bytes;
+                                        let sw_low = if len >= 256 { 0 } else { len as u8 };
+                                        let sw = ((SW_BYTES_REMAINING_PREFIX as u16) << 8)
+                                            | (sw_low as u16);
+                                        return format_sim_payload_status(sw);
+                                    }
+                                }
+                                format_sim_payload_status(SW_SUCCESS)
+                            }
+                            Err(sw) => format_sim_payload_status(sw),
+                        }
                     } else {
-                        format_sim_payload_status(SW_FILE_NOT_FOUND)
+                        format_sim_payload_status(SW_INCORRECT_PARAMS)
                     }
                 }
                 apdu::Instruction::Status => format_sim_payload_data(STATUS_FCP_HEX, SW_SUCCESS),
-                apdu::Instruction::ManageChannel => match apdu.p1 {
-                    MANAGE_CHANNEL_ACTION_OPEN => {
-                        if let Some(channel_idx) =
-                            self.logical_channels.iter().position(|&open| !open)
-                        {
-                            self.logical_channels[channel_idx] = true;
-                            let channel_hex = format!("{channel_idx:02X}");
-                            format_sim_payload_data(&channel_hex, SW_SUCCESS)
-                        } else {
-                            format_sim_payload_status(SW_NO_CHANNEL_AVAILABLE)
+                apdu::Instruction::ManageChannel => {
+                    let Ok(action) = apdu::ManageChannelAction::try_from(apdu.p1) else {
+                        return format_sim_payload_status(SW_INCORRECT_PARAMS);
+                    };
+                    match action {
+                        apdu::ManageChannelAction::Open => {
+                            if let Some(channel_idx) =
+                                self.logical_channels.iter().position(|&open| !open)
+                            {
+                                self.logical_channels[channel_idx] = true;
+                                let channel_hex = format!("{channel_idx:02X}");
+                                format_sim_payload_data(&channel_hex, SW_SUCCESS)
+                            } else {
+                                format_sim_payload_status(SW_NO_CHANNEL_AVAILABLE)
+                            }
+                        }
+                        apdu::ManageChannelAction::Close => {
+                            let target_idx = if apdu.p2 == 0 { idx } else { apdu.p2 as usize };
+                            if target_idx == 0 {
+                                format_sim_payload_status(SW_INCORRECT_PARAMS) // 6A86
+                            } else if target_idx >= self.logical_channels.len()
+                                || !self.logical_channels[target_idx]
+                            {
+                                format_sim_payload_status(SW_REFERENCED_DATA_NOT_FOUND) // 6A88
+                            } else {
+                                self.logical_channels[target_idx] = false;
+                                self.selected_aids[target_idx] = None;
+                                self.selected_files[target_idx] = None;
+                                self.response_buffer[target_idx].clear();
+                                format_sim_payload_status(SW_SUCCESS)
+                            }
                         }
                     }
-                    MANAGE_CHANNEL_ACTION_CLOSE => {
-                        let target_idx = apdu.p2 as usize;
-                        if target_idx == 0 {
-                            format_sim_payload_status(SW_INCORRECT_PARAMS) // 6A86
-                        } else if target_idx >= self.logical_channels.len() {
-                            format_sim_payload_status(SW_REFERENCED_DATA_NOT_FOUND) // 6A88
-                        } else if !self.logical_channels[target_idx] {
-                            format_sim_payload_status(SW_NO_CHANNEL_AVAILABLE) // 6A81
-                        } else {
-                            self.logical_channels[target_idx] = false;
-                            self.selected_aids[target_idx] = None;
-                            self.selected_files[target_idx] = None;
-                            format_sim_payload_status(SW_SUCCESS)
-                        }
-                    }
-                    _ => format_sim_payload_status(SW_INCORRECT_PARAMS),
-                },
+                }
+                apdu::Instruction::GetResponse => self.handle_get_response(idx, apdu),
                 _ => {
                     if access_type == SimAccessType::Cgla {
                         format_sim_payload_status(SW_INS_NOT_SUPPORTED)
@@ -1001,38 +1146,45 @@ impl SimService {
         Ok(Some(SimResponse::GenericLogicalChannelAccess(response_data)))
     }
 
-    fn handle_csim_manage_channel(&mut self, p1: u8, p2: u8) -> SimResult {
-        if p1 == MANAGE_CHANNEL_ACTION_OPEN {
-            // Open channel
-            if let Some(channel_idx) = self.logical_channels.iter().position(|&open| !open) {
-                self.logical_channels[channel_idx] = true;
-                self.selected_aids[channel_idx] = Some("CSIM".to_string()); // CSIM channel
-                let resp_hex = format!("{channel_idx:02X}{SW_SUCCESS:04X}");
-                Ok(Some(SimResponse::GenericSimAccess(format!("{},{resp_hex}", resp_hex.len()))))
-            } else {
-                // No channel available
-                Ok(Some(SimResponse::GenericSimAccess(format!("4,{SW_NO_CHANNEL_AVAILABLE:04X}"))))
-            }
-        } else if p1 == MANAGE_CHANNEL_ACTION_CLOSE {
-            // Close channel
-            let channel_idx = p2 as usize;
-            if channel_idx == 0 || channel_idx >= self.logical_channels.len() {
-                let status = if channel_idx == 0 {
-                    SW_INCORRECT_PARAMS
+    fn handle_csim_manage_channel(&mut self, channel_idx: usize, p1: u8, p2: u8) -> SimResult {
+        let Ok(action) = apdu::ManageChannelAction::try_from(p1) else {
+            let status = SW_INCORRECT_PARAMS;
+            return Ok(Some(SimResponse::GenericSimAccess(format!("4,{status:04X}"))));
+        };
+        match action {
+            apdu::ManageChannelAction::Open => {
+                if let Some(channel_idx) = self.logical_channels.iter().position(|&open| !open) {
+                    self.logical_channels[channel_idx] = true;
+                    self.selected_aids[channel_idx] = Some("CSIM".to_string()); // CSIM channel
+                    let resp_hex = format!("{channel_idx:02X}{SW_SUCCESS:04X}");
+                    Ok(Some(SimResponse::GenericSimAccess(format!(
+                        "{},{resp_hex}",
+                        resp_hex.len()
+                    ))))
                 } else {
-                    SW_REFERENCED_DATA_NOT_FOUND
-                };
-                Ok(Some(SimResponse::GenericSimAccess(format!("4,{status:04X}"))))
-            } else if !self.logical_channels[channel_idx] {
-                Ok(Some(SimResponse::GenericSimAccess(format!("4,{SW_NO_CHANNEL_AVAILABLE:04X}"))))
-            } else {
-                self.logical_channels[channel_idx] = false;
-                self.selected_aids[channel_idx] = None;
-                self.selected_files[channel_idx] = None;
-                Ok(Some(SimResponse::GenericSimAccess(format!("4,{SW_SUCCESS:04X}"))))
+                    // No channel available
+                    Ok(Some(SimResponse::GenericSimAccess(format!(
+                        "4,{SW_NO_CHANNEL_AVAILABLE:04X}"
+                    ))))
+                }
             }
-        } else {
-            Ok(Some(SimResponse::GenericSimAccess(format!("4,{SW_INCORRECT_PARAMS:04X}"))))
+            apdu::ManageChannelAction::Close => {
+                let target_idx = if p2 == 0 { channel_idx } else { p2 as usize };
+                if target_idx == 0 {
+                    let status = SW_INCORRECT_PARAMS;
+                    Ok(Some(SimResponse::GenericSimAccess(format!("4,{status:04X}"))))
+                } else if target_idx >= self.logical_channels.len()
+                    || !self.logical_channels[target_idx]
+                {
+                    let status = SW_REFERENCED_DATA_NOT_FOUND;
+                    Ok(Some(SimResponse::GenericSimAccess(format!("4,{status:04X}"))))
+                } else {
+                    self.logical_channels[target_idx] = false;
+                    self.selected_aids[target_idx] = None;
+                    self.selected_files[target_idx] = None;
+                    Ok(Some(SimResponse::GenericSimAccess(format!("4,{SW_SUCCESS:04X}"))))
+                }
+            }
         }
     }
 
@@ -1062,7 +1214,7 @@ impl SimService {
         }
 
         if parsed.ins == apdu::Instruction::ManageChannel {
-            self.handle_csim_manage_channel(parsed.p1, parsed.p2)
+            self.handle_csim_manage_channel(channel_idx, parsed.p1, parsed.p2)
         } else {
             let payload =
                 self.process_logical_channel_apdu(SimAccessType::Csim, channel_idx, &parsed);
@@ -1093,7 +1245,7 @@ impl SimService {
             Err(ExecutionResult::cme_error(CmeError::IncorrectPassword))
         }
     }
-    fn handle_set_cdma_subscription_source(&mut self, source: u8) -> SimResult {
+    fn handle_set_cdma_subscription_source(&mut self, source: CdmaSubscriptionSource) -> SimResult {
         self.cdma_subscription_source = source;
         Ok(None)
     }
@@ -1103,7 +1255,10 @@ impl SimService {
         Ok(Some(SimResponse::CdmaSubscriptionSource(source)))
     }
 
-    fn handle_set_cdma_roaming_preference(&mut self, preference: u8) -> SimResult {
+    fn handle_set_cdma_roaming_preference(
+        &mut self,
+        preference: CdmaRoamingPreference,
+    ) -> SimResult {
         self.cdma_roaming_preference = preference;
         Ok(None)
     }
@@ -1141,14 +1296,16 @@ impl SimService {
 
     pub fn handle_set_facility_lock(
         &mut self,
-        mode: u8,
+        mode: FacilityLockMode,
         passwd: Option<QuotedString>,
     ) -> SimResult {
-        if (mode == 0 || mode == 1) && self.state == SimState::PukRequired {
+        if (mode == FacilityLockMode::Unlock || mode == FacilityLockMode::Lock)
+            && self.state == SimState::PukRequired
+        {
             return Err(ExecutionResult::cme_error(CmeError::SimPukRequired));
         }
         match mode {
-            0 => {
+            FacilityLockMode::Unlock => {
                 let passwd = match passwd {
                     Some(p) => p,
                     None => return Err(ExecutionResult::cme_error(CmeError::IncorrectPassword)),
@@ -1170,7 +1327,7 @@ impl SimService {
                     Err(ExecutionResult::cme_error(CmeError::IncorrectPassword))
                 }
             }
-            1 => {
+            FacilityLockMode::Lock => {
                 let passwd = match passwd {
                     Some(p) => p,
                     None => return Err(ExecutionResult::cme_error(CmeError::IncorrectPassword)),
@@ -1192,8 +1349,9 @@ impl SimService {
                     Err(ExecutionResult::cme_error(CmeError::IncorrectPassword))
                 }
             }
-            2 => Ok(Some(SimResponse::FacilityLockStatus(if self.pin_enabled { 1 } else { 0 }))),
-            _ => Err(ExecutionResult::Unhandled),
+            FacilityLockMode::QueryStatus => {
+                Ok(Some(SimResponse::FacilityLockStatus(if self.pin_enabled { 1 } else { 0 })))
+            }
         }
     }
 
@@ -1219,7 +1377,7 @@ impl SimService {
     }
 
     pub fn execute<'a>(&mut self, command: &SimCommand<'a>) -> ExecutionResult {
-        info!("[SimService] Executing SIM command: {:?}", command);
+        info!("[SimService] Executing SIM command: {command:?}");
         if self.state == SimState::Absent {
             return ExecutionResult::cme_error(CmeError::SimNotInserted); /* SIM not inserted */
         }
@@ -1264,6 +1422,35 @@ impl SimService {
 
         sim_result.into()
     }
+
+    fn handle_get_response(&mut self, idx: usize, apdu: &apdu::ParsedApdu<'_>) -> String {
+        if apdu.p1 != 0x00 || apdu.p2 != 0x00 {
+            return format_sim_payload_status(SW_INCORRECT_PARAMS);
+        }
+        if self.response_buffer[idx].is_empty() {
+            return format_sim_payload_status(SW_REFERENCED_DATA_NOT_FOUND);
+        }
+
+        let req_len = if let Some(le) = apdu.expected_length() {
+            if le == 0 { 256 } else { le as usize }
+        } else {
+            self.response_buffer[idx].len()
+        };
+
+        let available = self.response_buffer[idx].len();
+        let take_len = req_len.min(available);
+        let chunk: Vec<u8> = self.response_buffer[idx].drain(..take_len).collect();
+        let remaining = self.response_buffer[idx].len();
+        let hex_data = hex::encode_upper(&chunk);
+
+        if remaining > 0 {
+            let sw_low = if remaining >= 256 { 0 } else { remaining as u8 };
+            let sw = ((SW_BYTES_REMAINING_PREFIX as u16) << 8) | (sw_low as u16);
+            format_sim_payload_data(&hex_data, sw)
+        } else {
+            format_sim_payload_data(&hex_data, SW_SUCCESS)
+        }
+    }
 }
 
 fn encode_msisdn_str(msisdn: &str) -> Vec<u8> {
@@ -1296,6 +1483,26 @@ fn encode_msisdn_str(msisdn: &str) -> Vec<u8> {
     result.extend_from_slice(&[0xFF, 0xFF]);
 
     result
+}
+
+fn generate_df_fcp(df_id: u16, active_aid: Option<&str>) -> String {
+    let mut fcp_bytes = hex::decode(STATUS_FCP_HEX).unwrap();
+    // Overwrite File ID in FCP template (Tag '83' at index 6: 83 02 3F 00)
+    fcp_bytes[8] = ((df_id >> 8) & 0xFF) as u8;
+    fcp_bytes[9] = (df_id & 0xFF) as u8;
+
+    if df_id == ADF_DEFAULT_FILE_ID
+        && let Some(aid) = active_aid
+        && let Ok(aid_bytes) = hex::decode(aid)
+    {
+        // Append Tag '84' (DF Name / AID)
+        fcp_bytes.push(TAG_DF_NAME);
+        fcp_bytes.push(aid_bytes.len() as u8);
+        fcp_bytes.extend(aid_bytes);
+        // Update Tag '62' length at index 1
+        fcp_bytes[1] = (fcp_bytes.len() - 2) as u8;
+    }
+    hex::encode_upper(fcp_bytes)
 }
 
 pub(crate) fn find_df(df: &DedicatedFile, id: u16) -> Option<&DedicatedFile> {
@@ -1419,4 +1626,28 @@ fn format_sim_payload_data(data_hex: &str, status_word: u16) -> String {
 
 fn format_sim_payload_status(status_word: u16) -> String {
     format_sim_payload_data("", status_word)
+}
+
+// Helper functions for state synchronization and status word parsing
+fn get_status_word_from_payload(payload: &str) -> Option<u16> {
+    let part2 = payload.split(',').nth(1)?;
+    if part2.len() < 4 {
+        return None;
+    }
+    let sw_str = &part2[part2.len() - 4..];
+    u16::from_str_radix(sw_str, 16).ok()
+}
+
+fn is_error_sw(sw: u16) -> bool {
+    let high = (sw >> 8) as u8;
+    !matches!(high, 0x90 | 0x91 | 0x92 | 0x9F | 0x61 | 0x62 | 0x63)
+}
+
+fn get_channel_idx_from_open_response(payload: &str) -> Option<usize> {
+    let part2 = payload.split(',').nth(1)?;
+    if part2.len() < 6 {
+        return None;
+    }
+    let channel_hex = &part2[0..2];
+    usize::from_str_radix(channel_hex, 16).ok()
 }
