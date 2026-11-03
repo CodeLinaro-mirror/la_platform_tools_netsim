@@ -333,8 +333,10 @@ impl DeliverPdu {
 
     fn to_bytes(&self) -> Vec<u8> {
         let address_bytes = encode_address(&self.sender);
+        let pdu_type =
+            if self.user_data.has_udh() { SMS_DELIVER_UDHI_PDU_TYPE } else { SMS_DELIVER_PDU_TYPE };
         [
-            [PDU_SCA_DEFAULT, SMS_DELIVER_PDU_TYPE].as_slice(),
+            [PDU_SCA_DEFAULT, pdu_type].as_slice(),
             address_bytes.as_slice(),
             [TP_PID_DEFAULT, self.user_data.dcs().as_u8()].as_slice(),
             self.scts_bcd.as_slice(),
@@ -349,10 +351,20 @@ impl DeliverPdu {
     }
 }
 
-/// Creates an SMS-DELIVER PDU from sender number and plain text, selecting
-/// GSM 7-bit or UCS-2 per 3GPP TS 23.038 § 4. Returns the hex-encoded PDU string.
-pub(crate) fn create_deliver_pdu(sender: &str, text: &str, scts_bcd: [u8; 7]) -> String {
-    segment::TextMessage::new(text).to_deliver_pdu(sender, scts_bcd).to_hex()
+/// Creates SMS-DELIVER PDUs from sender number and plain text, segmenting
+/// into concatenated parts with UDH if necessary per 3GPP TS 23.040 § 9.2.3.24.1.
+/// Returns the hex-encoded PDU strings.
+pub(crate) fn create_deliver_pdus<F>(
+    sender: &str,
+    text: &str,
+    scts_bcd: [u8; 7],
+    next_reference: F,
+) -> Result<Vec<String>, EncodeError>
+where
+    F: FnOnce() -> u8,
+{
+    let pdus = segment::TextMessage::new(text).to_deliver_pdus(sender, scts_bcd, next_reference)?;
+    Ok(pdus.into_iter().map(|pdu| pdu.to_hex()).collect())
 }
 
 pub(crate) fn try_decode_hex(pdu: &[u8]) -> Option<Vec<u8>> {
@@ -674,14 +686,41 @@ mod tests {
     #[test]
     fn test_create_deliver_pdu_gsm7() {
         let scts = [0x22, 0x01, 0x01, 0x12, 0x00, 0x00, 0x00];
-        let hex_str = super::create_deliver_pdu("123456", "hello", scts);
-        assert_eq!(hex_str, "0024068121436500002201011200000005E8329BFD06");
+        let pdus = super::create_deliver_pdus("123456", "hello", scts, || 0).unwrap();
+        assert_eq!(pdus, vec!["0024068121436500002201011200000005E8329BFD06"]);
     }
 
     #[test]
     fn test_create_deliver_pdu_ucs2() {
         let scts = [0x22, 0x01, 0x01, 0x12, 0x00, 0x00, 0x00];
-        let hex_str = super::create_deliver_pdu("123456", "Hello 🚀", scts);
-        assert_eq!(hex_str, "002406812143650008220101120000001000480065006C006C006F0020D83DDE80");
+        let pdus = super::create_deliver_pdus("123456", "Hello 🚀", scts, || 0).unwrap();
+        assert_eq!(
+            pdus,
+            vec!["002406812143650008220101120000001000480065006C006C006F0020D83DDE80"]
+        );
+    }
+
+    #[test]
+    fn test_create_deliver_pdus_sets_udhi() {
+        let scts = [0x22, 0x01, 0x01, 0x12, 0x00, 0x00, 0x00];
+
+        // Single-part GSM-7 message: no UDHI (PDU type 0x24)
+        let single_pdus = super::create_deliver_pdus("123456", "Hello", scts, || 1).unwrap();
+        assert_eq!(single_pdus.len(), 1);
+        let first_single = single_pdus.first().expect("single pdu");
+        assert!(first_single.starts_with("0024"), "expected 0024 without UDHI: {first_single}");
+
+        // Multi-part GSM-7 message (200 chars > 160): UDHI set (PDU type 0x64)
+        let long_text = "A".repeat(200);
+        let multi_pdus = super::create_deliver_pdus("123456", &long_text, scts, || 42).unwrap();
+        assert_eq!(multi_pdus.len(), 2);
+        let part1 = multi_pdus.first().expect("part 1");
+        let part2 = multi_pdus.get(1).expect("part 2");
+        assert!(part1.starts_with("0064"), "part 1 UDHI: {part1}");
+        assert!(part2.starts_with("0064"), "part 2 UDHI: {part2}");
+        // Verify UDH in part 1 has ref 42 (0x2A), total 2, seq 1: 0500032A0201
+        assert!(part1.contains("0500032A0201"));
+        // Verify UDH in part 2 has ref 42 (0x2A), total 2, seq 2: 0500032A0202
+        assert!(part2.contains("0500032A0202"));
     }
 }

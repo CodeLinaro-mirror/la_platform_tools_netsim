@@ -240,6 +240,7 @@ pub struct SmsService {
     quirks: Quirks,
     clock: Arc<dyn Clock>,
     message_reference: u8,
+    concat_reference: u8,
     messages: BTreeMap<usize, SimSmsMessage>,
     storage1: MessageStorage,
     storage2: MessageStorage,
@@ -255,6 +256,7 @@ impl Default for SmsService {
     fn default() -> Self {
         Self {
             message_reference: 1,
+            concat_reference: 1,
             quirks: Default::default(),
             clock: Arc::new(SystemClock),
             messages: Default::default(),
@@ -284,6 +286,14 @@ impl SmsService {
         let mr = self.message_reference;
         self.message_reference = self.message_reference.wrapping_add(1);
         mr
+    }
+
+    /// Allocates the next 8-bit concatenation reference, which ties together
+    /// the parts of one multi-part message (3GPP TS 23.040 § 9.2.3.24.1).
+    pub(crate) fn next_concat_reference(&mut self) -> u8 {
+        let reference = self.concat_reference;
+        self.concat_reference = self.concat_reference.wrapping_add(1);
+        reference
     }
 
     pub fn is_waiting_for_prompt(&self) -> bool {

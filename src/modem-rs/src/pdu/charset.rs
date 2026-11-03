@@ -175,6 +175,21 @@ pub(super) enum Alphabet {
     Ucs2,
 }
 
+/// Maximum TP-User-Data payload size in octets per 3GPP TS 23.040 § 9.2.3.24.
+const MAX_TP_UD_OCTETS: usize = 140;
+/// Total octets in an 8-bit reference concatenated SMS UDH (`[UDHL=0x05, IEI=0x00, IEDL=0x03, ref, total, seq]`).
+pub(super) const CONCAT_UDH_OCTETS: usize = 6;
+/// Number of 7-bit septets occupied by the 6-octet (48-bit) concatenation UDH (`ceil(48 / 7) = 7`, leaving 1 fill bit).
+pub(super) const CONCAT_UDH_SEPTETS: usize = (CONCAT_UDH_OCTETS * 8).div_ceil(7);
+/// Maximum GSM 7-bit septets in an unsegmented SMS (`(140 * 8) / 7 = 160`).
+const GSM7_MAX_UNSEGMENTED_SEPTETS: usize = (MAX_TP_UD_OCTETS * 8) / 7;
+/// Maximum UTF-16 code units in an unsegmented UCS-2 SMS (`140 / 2 = 70`).
+const UCS2_MAX_UNSEGMENTED_CHARS: usize = MAX_TP_UD_OCTETS / 2;
+/// Maximum GSM 7-bit septets per concatenated SMS segment (`160 - 7 = 153`).
+const GSM7_MAX_CONCAT_SEPTETS: usize = GSM7_MAX_UNSEGMENTED_SEPTETS - CONCAT_UDH_SEPTETS;
+/// Maximum UTF-16 code units per concatenated UCS-2 SMS segment (`(140 - 6) / 2 = 67`).
+const UCS2_MAX_CONCAT_CHARS: usize = (MAX_TP_UD_OCTETS - CONCAT_UDH_OCTETS) / 2;
+
 impl Alphabet {
     /// Classifies `text` into the most compact supported alphabet.
     ///
@@ -193,12 +208,19 @@ impl Alphabet {
 
     pub const fn max_unsegmented_capacity(self) -> usize {
         match self {
-            Self::Gsm7 => 160,
-            Self::Ucs2 => 70,
+            Self::Gsm7 => GSM7_MAX_UNSEGMENTED_SEPTETS,
+            Self::Ucs2 => UCS2_MAX_UNSEGMENTED_CHARS,
         }
     }
 
-    fn char_cost(self, ch: char) -> usize {
+    pub(super) const fn max_concat_segment_capacity(self) -> usize {
+        match self {
+            Self::Gsm7 => GSM7_MAX_CONCAT_SEPTETS,
+            Self::Ucs2 => UCS2_MAX_CONCAT_CHARS,
+        }
+    }
+
+    pub(super) fn char_cost(self, ch: char) -> usize {
         match self {
             Self::Gsm7 => gsm7_char_cost(ch).unwrap_or(1),
             Self::Ucs2 => ch.len_utf16(),
