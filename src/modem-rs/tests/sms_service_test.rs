@@ -454,17 +454,33 @@ fn test_incoming_sms_pdu_mode_plain_text() {
     when_voice_registration_set(&mut world, "A", RegistrationStatus::RegisteredHome);
 
     // Set PDU Mode
-    when_at_command_sent(&mut world, "A", "AT+CMGF=0");
-    then_response_is(&mut world, "A", "OK");
+    world.send_and_expect_ok("A", "AT+CMGF=0");
 
     // Trigger incoming SMS with plain text
     when_incoming_sms_received(&mut world, "A", TEST_PHONE_NUMBER, TEST_SMS_TEXT);
 
-    // Expect +CMT response header with TPDU length 38
-    then_wait_for_response_containing(&mut world, "A", &format!("+CMT: ,{TEST_SMS_UCS2_TPDU_LEN}"));
+    // Expect +CMT response header with the GSM 7-bit TPDU length
+    then_wait_for_response_containing(&mut world, "A", &format!("+CMT: ,{TEST_SMS_GSM7_TPDU_LEN}"));
 
-    // Expect the PDU line containing the UCS-2 encoded "Hello World"
-    then_wait_for_response_containing(&mut world, "A", TEST_SMS_TEXT_UCS2_HEX);
+    // Expect the PDU line containing the GSM 7-bit packed "Hello World"
+    then_wait_for_response_containing(&mut world, "A", TEST_SMS_GSM7_PACKED_HEX);
+}
+
+#[test]
+fn test_incoming_sms_pdu_mode_unicode_text() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    when_voice_registration_set(&mut world, "A", RegistrationStatus::RegisteredHome);
+
+    // Set PDU Mode
+    world.send_and_expect_ok("A", "AT+CMGF=0");
+
+    // Trigger incoming SMS with unicode emoji text "👋", which is outside the
+    // GSM 7-bit default alphabet and must fall back to UCS-2.
+    when_incoming_sms_received(&mut world, "A", TEST_PHONE_NUMBER, TEST_SMS_UNICODE_TEXT);
+
+    then_wait_for_response_containing(&mut world, "A", &format!("+CMT: ,{TEST_SMS_UCS2_TPDU_LEN}"));
+    then_wait_for_response_containing(&mut world, "A", TEST_SMS_UCS2_PACKED_HEX);
 }
 
 #[test]
@@ -474,8 +490,7 @@ fn test_sms_send_abort() {
     when_voice_registration_set(&mut world, "A", RegistrationStatus::RegisteredHome);
 
     // Set PDU Mode
-    when_at_command_sent(&mut world, "A", "AT+CMGF=0");
-    then_response_is(&mut world, "A", "OK");
+    world.send_and_expect_ok("A", "AT+CMGF=0");
 
     // Start SMS send (PDU mode)
     when_at_command_sent(&mut world, "A", &format!("AT+CMGS={TEST_SMS_TPDU_LEN}"));
@@ -506,8 +521,7 @@ fn test_sms_pdu_error_when_sim_absent() {
     then_wait_for_response_containing(&mut world, "A", "+CPIN: ABSENT");
 
     // Set PDU Mode
-    when_at_command_sent(&mut world, "A", "AT+CMGF=0");
-    then_response_is(&mut world, "A", "OK");
+    world.send_and_expect_ok("A", "AT+CMGF=0");
 
     // Start SMS store (PDU mode)
     // AT+CMGW=<length>
@@ -1146,4 +1160,83 @@ fn test_incoming_pdu_injection_serialized_until_cnma_ack() {
 
     then_wait_for_response_containing(&mut world, "A", &format!("+CMT: ,{TEST_SMS_TPDU_LEN}"));
     then_response_is(&mut world, "A", TEST_SMS_PDU);
+}
+
+#[test]
+fn test_text_sms_gsm7_packing_limit_exact_160_chars() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    when_voice_registration_set(&mut world, "A", RegistrationStatus::RegisteredHome);
+
+    world.send_and_expect_ok("A", "AT+CMGF=1");
+
+    when_at_command_sent(&mut world, "A", "AT+CMGS=\"12345\"");
+    then_prompt_is(&mut world, "A", "> ");
+
+    let payload = format!("{}1A", hex::encode("A".repeat(160)));
+    when_hex_bytes_sent(&mut world, "A", &payload);
+    then_response_contains(&mut world, "A", "+CMGS: ");
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_text_sms_gsm7_packing_limit_exceeded_161_chars() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    when_voice_registration_set(&mut world, "A", RegistrationStatus::RegisteredHome);
+
+    world.send_and_expect_ok("A", "AT+CMEE=1");
+    world.send_and_expect_ok("A", "AT+CMGF=1");
+
+    when_at_command_sent(&mut world, "A", "AT+CMGS=\"12345\"");
+    then_prompt_is(&mut world, "A", "> ");
+
+    let payload = format!("{}1A", hex::encode("A".repeat(161)));
+    when_hex_bytes_sent(&mut world, "A", &payload);
+    then_response_is(&mut world, "A", "+CMS ERROR: 305");
+}
+
+#[test]
+fn test_text_sms_gsm7_packing_limit_extension_chars_80() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    when_voice_registration_set(&mut world, "A", RegistrationStatus::RegisteredHome);
+
+    world.send_and_expect_ok("A", "AT+CMGF=1");
+
+    when_at_command_sent(&mut world, "A", "AT+CMGS=\"12345\"");
+    then_prompt_is(&mut world, "A", "> ");
+
+    // 80 curly braces = 80 * 2 = 160 septets
+    let payload = format!("{}1A", hex::encode("{".repeat(80)));
+    when_hex_bytes_sent(&mut world, "A", &payload);
+    then_response_contains(&mut world, "A", "+CMGS: ");
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
+fn test_text_sms_ucs2_packing_limits() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    when_voice_registration_set(&mut world, "A", RegistrationStatus::RegisteredHome);
+
+    world.send_and_expect_ok("A", "AT+CMEE=1");
+    world.send_and_expect_ok("A", "AT+CMGF=1");
+
+    // 35 rocket emojis = 35 * 2 = 70 UTF-16 code units (fits in 70-unit UCS-2 capacity)
+    when_at_command_sent(&mut world, "A", "AT+CMGS=\"12345\"");
+    then_prompt_is(&mut world, "A", "> ");
+
+    let payload_70 = format!("{}1A", hex::encode("🚀".repeat(35)));
+    when_hex_bytes_sent(&mut world, "A", &payload_70);
+    then_response_contains(&mut world, "A", "+CMGS: ");
+    then_response_is(&mut world, "A", "OK");
+
+    // 36 rocket emojis = 36 * 2 = 72 UTF-16 code units (exceeds 70-unit capacity -> CMS ERROR 305)
+    when_at_command_sent(&mut world, "A", "AT+CMGS=\"12345\"");
+    then_prompt_is(&mut world, "A", "> ");
+
+    let payload_72 = format!("{}1A", hex::encode("🚀".repeat(36)));
+    when_hex_bytes_sent(&mut world, "A", &payload_72);
+    then_response_is(&mut world, "A", "+CMS ERROR: 305");
 }

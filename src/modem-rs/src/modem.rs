@@ -181,7 +181,8 @@ impl ModemImpl {
             self.id, self.sms_service.message_format
         );
         if self.sms_service.message_format == MessageFormat::Pdu {
-            let pdu_hex = crate::pdu::create_deliver_pdu_ucs2(sender, text);
+            let scts = crate::pdu::get_current_timestamp_bcd();
+            let pdu_hex = crate::pdu::create_deliver_pdu(sender, text, scts);
             return self.generate_incoming_pdu(&pdu_hex).into_iter().collect();
         }
         // Format: +CMT: "<sender>",,"<timestamp>"\r\n<text>
