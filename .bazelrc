@@ -32,8 +32,9 @@ common:standalone --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
 build:standalone --host_platform='@platforms//host'
 build:standalone --cxxopt=-std=c++20
 build:standalone --host_cxxopt=-std=c++20
-build:standalone --force_pic
-build:standalone --@rules_rust//rust/settings:experimental_use_cc_common_link
+
+# Host ares.h (e.g. Homebrew on Intel macOS) leaks into gRPC's layering_check.
+build:standalone --define grpc_no_ares=true
 build:standalone --workspace_status_command="python3 scripts/version_stamp.py"
 
 # Credential helper for the GCS-hosted hermetic SDK archives (see
@@ -76,6 +77,12 @@ build --proto_toolchain_for_cc=@protobuf//:cc_toolchain
 # Deliberately not enabled on Windows, where the emulator notes it breaks gRPC.
 build:linux --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 build:macos --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
+
+# rules_rust cc_common_link produces process_wrapper.exe.exe on Windows.
+build:linux --force_pic
+build:linux --@rules_rust//rust/settings:experimental_use_cc_common_link
+build:macos --force_pic
+build:macos --@rules_rust//rust/settings:experimental_use_cc_common_link
 
 # Python launcher settings for @pdl-compiler//:pdl_cxx_generator, which
 # rootcanal's *_cxx_gen genrules run as a tool. Mirrors build/bazel/tool.bazelrc;
