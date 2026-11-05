@@ -162,5 +162,23 @@ build:linux --workspace_status_command="../../prebuilts/python/linux-x86/bin/pyt
 build:macos --workspace_status_command="../../prebuilts/python/darwin-x86/bin/python3 scripts/version_stamp.py"
 build:windows --workspace_status_command="../../prebuilts/python/windows-x86/python scripts/version_stamp.py"
 
+common:standalone_windows --config=standalone
+common:standalone_windows --repo_env=BAZEL_LLVM="C:/Program Files/LLVM"
+build:standalone_windows --cxxopt=/std:c++20 --host_cxxopt=/std:c++20
+# clang-cl ignores build:standalone's GNU-style -std=c++20.
+build:standalone_windows --copt=-Wno-unknown-argument --host_copt=-Wno-unknown-argument
+build:standalone_windows --features=static_link_msvcrt
+build:standalone_windows --@rules_rust//rust/settings:extra_rustc_flag=-Ctarget-feature=+crt-static
+build:standalone_windows --workspace_status_command="python scripts/version_stamp.py"
+build:standalone_windows --shell_executable="C:/Program Files/Git/bin/bash.exe"
+common:standalone_windows_x64 --config=standalone_windows
+build:standalone_windows_x64 --extra_execution_platforms=//:windows_x64_clang_cl
+build:standalone_windows_x64 --extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-x64_windows-clang-cl
+common:standalone_windows_arm64 --config=standalone_windows
+build:standalone_windows_arm64 --extra_execution_platforms=//:windows_arm64_clang_cl
+build:standalone_windows_arm64 --extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-arm64_windows-clang-cl
+# rules_cc's clang-cl arm64 config does not pass --target.
+build:standalone_windows_arm64 --copt=--target=aarch64-pc-windows-msvc --host_copt=--target=aarch64-pc-windows-msvc
+
 # User local overrides
 try-import %workspace%/user.bazelrc
