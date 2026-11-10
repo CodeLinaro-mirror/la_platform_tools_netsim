@@ -87,10 +87,7 @@ impl ModemImpl {
         let enable_unsol = profile.enable_unsolicited_urcs.unwrap_or(true);
         let home_plmn = profile.home_plmn();
         let sim_service = SimService::from_profile(&profile);
-        let mut misc_service = MiscService::new(clock.clone());
-        if quirks.auto_ctzv {
-            misc_service.set_ctzv_mode(true);
-        }
+        let misc_service = MiscService::new(quirks, clock.clone());
         Self {
             id,
             enable_unsolicited_urcs: enable_unsol,
