@@ -52,13 +52,13 @@ genrule(
     cmd = "$(execpath @pdl-compiler//:pdlc) --output-format rust $(SRCS) > $(OUTS)",
     tools = ["@pdl-compiler//:pdlc"],
     visibility = [
-        "//next/packets:__pkg__",
+        "//src/packets:__pkg__",
     ],
 )
 
 alias(
     name = "netsim_stripped",
-    actual = "//next/cli:netsim_stripped",
+    actual = "//src/cli:netsim_stripped",
 )
 
 config_setting(
@@ -69,17 +69,37 @@ config_setting(
 
 alias(
     name = "netsim",
-    actual = "//next/cli:netsim",
+    actual = "//src/cli:netsim",
 )
 
 alias(
     name = "netsimd_stripped",
-    actual = "//next/daemon:daemon_stripped",
+    actual = "//src/daemon:netsimd_stripped",
 )
 
 alias(
     name = "netsimd",
-    actual = "//next/daemon:daemon",
+    actual = "//src/daemon:netsimd",
+)
+
+platform(
+    name = "windows_x64_clang_cl",
+    constraint_values = [
+        "@platforms//os:windows",
+        "@platforms//cpu:x86_64",
+        "@rules_cc//cc/private/toolchain:clang-cl",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "windows_arm64_clang_cl",
+    constraint_values = [
+        "@platforms//os:windows",
+        "@platforms//cpu:aarch64",
+        "@rules_cc//cc/private/toolchain:clang-cl",
+    ],
+    visibility = ["//visibility:public"],
 )
 
 py_test(
@@ -96,4 +116,14 @@ py_test(
     data = ["//proto:netsim_proto_srcs"],
     imports = ["scripts"],
     main = "scripts/tasks/compile_install_task_test.py",
+)
+
+py_test(
+    name = "err_code_sites_test",
+    srcs = [
+        "scripts/err_code_sites.py",
+        "scripts/err_code_sites_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/err_code_sites_test.py",
 )
