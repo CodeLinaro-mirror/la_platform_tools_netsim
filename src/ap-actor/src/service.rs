@@ -112,24 +112,16 @@ impl ActorService for ApActor {
                     }
                 };
 
-                if !ap_state.associations.remove(&mac) {
+                if !ap_state.associations.contains(&mac) {
                     warn!(
                         code = crate::err::Code::ForceDisconnectUnknownMac as u32,
                         "Requested force disconnect for unknown MAC: {}", mac
                     );
                     continue;
                 }
-
-                // Also clear sessions if any
-                if let Some(wpa) = &mut ap_state.wpa {
-                    wpa.remove_session(&mac);
-                }
-                ap_state.sae_sessions.remove(&mac);
-                ap_state.eap_sessions.remove(&mac);
+                ap_state.clear_station_state(&mac);
                 self.shared_keys.remove_session(&mac);
                 self.shared_keys.remove_station_bssid(&mac);
-
-                // Send Deauth Frame
                 send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
             }
         }
@@ -219,19 +211,11 @@ impl ActorService for ApActor {
                 })?;
                 let ap_state = self.aps.get_mut(&id).ok_or(ApError::ApNotFound(id.0))?;
 
-                if ap_state.associations.remove(&mac) {
+                if ap_state.associations.contains(&mac) {
                     info!("ApActor: Force disconnecting MAC {} from AP {}", mac, id);
-
-                    // Clear sessions if any
-                    if let Some(wpa) = &mut ap_state.wpa {
-                        wpa.remove_session(&mac);
-                    }
-                    ap_state.sae_sessions.remove(&mac);
-                    ap_state.eap_sessions.remove(&mac);
+                    ap_state.clear_station_state(&mac);
                     self.shared_keys.remove_session(&mac);
                     self.shared_keys.remove_station_bssid(&mac);
-
-                    // Send Deauth Frame
                     send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
                 } else {
                     warn!(

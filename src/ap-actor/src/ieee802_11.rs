@@ -16,13 +16,22 @@ use actor_framework::DynContext;
 use netsim_model::{ChipId, WifiMode};
 use netsim_packets::{
     AssociationResponseFixedFields, AuthenticationFixedFields, BeaconFixedFields,
-    BeaconFrameHeader, FrameControl, IeIterator, Ieee80211, LlcSnapHeader, MacHeader3Addr,
-    control_field, management_subtype, sap, tags, write_ie, write_wmm_param_element,
+    BeaconFrameHeader, EAPOL_TYPE_KEY, EAPOL_TYPE_PACKET, EAPOL_TYPE_START, FrameControl,
+    IeIterator, Ieee80211, LlcSnapHeader, MacHeader3Addr, control_field, management_subtype, sap,
+    tags, write_ie, write_wmm_param_element,
 };
 use tracing::{debug, error, info, warn};
 use zerocopy::{FromBytes, IntoBytes, U16};
 
-use crate::{ApActor, ApError, ApState, sae::SaeStateMachine, shared::SharedKeyStore};
+use crate::{
+    ApActor, ApError, ApState,
+    eap_auth::{EapAuthenticator, EapOutput},
+    sae::SaeStateMachine,
+    shared::SharedKeyStore,
+    wpa_auth::{WpaAuthenticator, WpaOutput},
+};
+
+const GTK_LEN: usize = 16;
 
 /// Handles 802.11 Management Frames
 #[derive(Clone, Debug)]
@@ -509,23 +518,24 @@ impl Ieee80211Manager {
             _ => {}
         }
 
-        let mut msgs = Vec::new();
-        let resp = self.build_assoc_resp(ap, src, 0);
-        msgs.push(bytes::Bytes::from(resp));
+        let msgs = vec![bytes::Bytes::from(self.build_assoc_resp(ap, src, 0))];
+
+        ap.wpa_sessions.remove(&src);
+        ap.eap_sessions.remove(&src);
+        ap.purge_delayed_frames(&src);
+        shared_keys.remove_session(&src);
 
         // Init WPA if configured
         if let Some(passphrase) = &ap.config.wpa_passphrase {
             let rsn_ie = crate::rsn::build_rsn_ie(&ap.config);
-            let bssid = ap.config.bssid;
-            let global_gtk = shared_keys.get_gtk(&bssid).unwrap_or_else(|| {
-                let gtk_bytes = crate::ffi::RandBytes(16);
-                let mut new_gtk = [0u8; 16];
-                new_gtk.copy_from_slice(&gtk_bytes);
-                shared_keys.set_gtk(bssid, new_gtk);
+            let global_gtk = shared_keys.get_gtk(&ap.config.bssid).unwrap_or_else(|| {
+                let mut new_gtk = [0u8; GTK_LEN];
+                new_gtk.copy_from_slice(&crate::ffi::RandBytes(GTK_LEN));
+                shared_keys.set_gtk(ap.config.bssid, new_gtk);
                 new_gtk
             });
 
-            let mut authenticator = crate::wpa_auth::WpaAuthenticator::new(
+            let mut authenticator = WpaAuthenticator::new(
                 ap.config.bssid,
                 src,
                 ap.config.ssid.as_bytes(),
@@ -536,7 +546,7 @@ impl Ieee80211Manager {
 
             if let Ok(m1) = authenticator.initiate_handshake() {
                 let m1_frame = self.wrap_eapol(ap, src, &m1);
-                ap.wpa = Some(authenticator);
+                ap.wpa_sessions.insert(src, authenticator);
 
                 // 150ms buffer prevents EAPOL M1 from racing via AF_PACKET against the
                 // asynchronous Netlink Association event. Without it,
@@ -619,19 +629,9 @@ impl Ieee80211Manager {
         shared_keys: &SharedKeyStore,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let src = frame.get_source();
-        info!("ApActor: Received Deauth from {}", src);
-
-        // Check if we have a session for this source
-        if let Some(_wpa) = &ap.wpa {
-            // Since ApState currently supports only a single session/authenticator,
-            // we clear it indiscriminately. Future multi-station support will need keyed
-            // lookup.
-            ap.wpa = None;
-        }
-
+        info!("ApActor: Received Deauth/Disassoc from {}", src);
+        ap.clear_station_state(&src);
         shared_keys.remove_session(&src);
-        ap.associations.remove(&src);
-
         Ok(vec![])
     }
 
@@ -690,9 +690,10 @@ impl Ieee80211Manager {
             return Ok(vec![]);
         }
 
-        info!("ApActor: Received EAPOL frame from src={}", ieee80211_frame.get_source());
+        let src = ieee80211_frame.get_source();
+        info!("ApActor: Received EAPOL frame from src={}", src);
         let frame_payload = ieee80211_frame.get_payload();
-        let Some(payload) = frame_payload.get(8..) else {
+        let Some(payload) = frame_payload.get(std::mem::size_of::<LlcSnapHeader>()..) else {
             return Ok(vec![]);
         };
 
@@ -701,7 +702,7 @@ impl Ieee80211Manager {
         };
 
         // EAPOL-Start (Type 1)
-        if eapol_type == 1 {
+        if eapol_type == EAPOL_TYPE_START {
             if !ap.config.enterprise_enabled {
                 warn!(
                     code = crate::err::Code::EapolStartEnterpriseDisabled as u32,
@@ -710,23 +711,16 @@ impl Ieee80211Manager {
                 return Ok(vec![]);
             }
             // Start EAP
-            let mut auth = crate::eap_auth::EapAuthenticator::new(
-                ap.config.bssid,
-                ieee80211_frame.get_source(),
-            );
+            let mut auth = EapAuthenticator::new(ap.config.bssid, src);
             match auth.start() {
                 Ok(outputs) => {
                     let mut frames = Vec::new();
                     for out in outputs {
-                        if let crate::eap_auth::EapOutput::Frame(data) = out {
-                            frames.push(bytes::Bytes::from(self.wrap_eapol(
-                                ap,
-                                ieee80211_frame.get_source(),
-                                &data,
-                            )));
+                        if let EapOutput::Frame(data) = out {
+                            frames.push(bytes::Bytes::from(self.wrap_eapol(ap, src, &data)));
                         }
                     }
-                    ap.eap_sessions.insert(ieee80211_frame.get_source(), auth);
+                    ap.eap_sessions.insert(src, auth);
                     return Ok(frames);
                 }
                 Err(error) => {
@@ -741,22 +735,18 @@ impl Ieee80211Manager {
         }
 
         // EAP-Packet (Type 0)
-        if eapol_type == 0 {
-            if let Some(auth) = ap.eap_sessions.get_mut(&ieee80211_frame.get_source()) {
+        if eapol_type == EAPOL_TYPE_PACKET {
+            if let Some(auth) = ap.eap_sessions.get_mut(&src) {
                 match auth.handle_eap(eap_packet) {
                     Ok(outputs) => {
                         let mut frames = Vec::new();
                         for out in outputs {
                             match out {
-                                crate::eap_auth::EapOutput::Frame(data) => {
-                                    frames.push(bytes::Bytes::from(self.wrap_eapol(
-                                        ap,
-                                        ieee80211_frame.get_source(),
-                                        &data,
-                                    )));
+                                EapOutput::Frame(data) => {
+                                    frames.push(bytes::Bytes::from(self.wrap_eapol(ap, src, &data)))
                                 }
-                                crate::eap_auth::EapOutput::Success => {
-                                    info!("EAP: Success for {}", ieee80211_frame.get_source());
+                                EapOutput::Success => {
+                                    info!("EAP: Success for {}", src);
                                     // TODO: Key Derivation / PMK setting?
                                     // For now, we are Authenticated.
                                 }
@@ -771,19 +761,16 @@ impl Ieee80211Manager {
                     }
                 }
             } else {
-                debug!("EAP Packet from unknown session {}", ieee80211_frame.get_source());
+                debug!("EAP Packet from unknown session {}", src);
                 return Ok(vec![]);
             }
         }
 
         // Key (Type 3) - WPA
-        if eapol_type == 3 {
-            let wpa = match &mut ap.wpa {
-                Some(wpa) => wpa,
-                None => {
-                    debug!("ApActor: Received EAPOL-Key but WPA not configured");
-                    return Ok(vec![]);
-                }
+        if eapol_type == EAPOL_TYPE_KEY {
+            let Some(wpa) = ap.wpa_sessions.get_mut(&src) else {
+                debug!("ApActor: Received EAPOL-Key without active WPA session for {}", src);
+                return Ok(vec![]);
             };
 
             let outputs = match wpa.handle_eapol(payload) {
@@ -798,17 +785,15 @@ impl Ieee80211Manager {
             };
 
             let mut frames = Vec::new();
-            let src = ieee80211_frame.get_source();
             info!("ApActor: EAPOL produced {} outputs for {}", outputs.len(), src);
 
             for out in outputs {
                 match out {
-                    crate::wpa_auth::WpaOutput::Frame(data) => {
+                    WpaOutput::Frame(data) => {
                         debug!("ApActor: Sending EAPOL response (len={})", data.len());
-                        let wrapped = self.wrap_eapol(ap, src, &data);
-                        frames.push(bytes::Bytes::from(wrapped));
+                        frames.push(bytes::Bytes::from(self.wrap_eapol(ap, src, &data)));
                     }
-                    crate::wpa_auth::WpaOutput::InstallKey { key_index, key, cipher } => {
+                    WpaOutput::InstallKey { key_index, key, cipher } => {
                         // Key Install Logic
                         info!("ApActor: Installing PTK.");
                         if key_index == 0 {

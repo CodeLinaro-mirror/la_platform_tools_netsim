@@ -33,6 +33,8 @@ const MGMT_AUTH_FC: u16 = 0x00B0;
 const EAPOL_M1_DELAY: Duration = Duration::from_millis(150);
 const DELAYED_FRAME_READY_WAIT: Duration = EAPOL_M1_DELAY.saturating_add(Duration::from_millis(10));
 
+pub const DEFAULT_AP_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+
 pub fn generate_random_mac() -> [u8; 6] {
     let mut rng = rand::rng();
     [0x02, 0x00, 0x00, 0x00, rng.random(), rng.random()]
@@ -83,7 +85,7 @@ impl ApWorld {
             tx_to_ap: None,
             rx_from_ap: None,
             ap_id: None,
-            ap_bssid: MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            ap_bssid: MacAddr::new(DEFAULT_AP_MAC),
             actor_handle: Some(handle),
             next_ap_id: 1001,
             shared_keys,
@@ -186,15 +188,24 @@ impl ApWorld {
         self.given_a_registered_ap_with_config(config).await;
     }
 
-    fn header_to_ap(&self, fc: u16, src_mac: MacAddr) -> MacHeader3Addr {
+    pub(crate) fn header_to_bssid(
+        &self,
+        fc: u16,
+        src_mac: MacAddr,
+        bssid: MacAddr,
+    ) -> MacHeader3Addr {
         MacHeader3Addr::new(
             FrameControl::new(fc),
             0,
-            self.ap_bssid,
+            bssid,
             src_mac,
-            self.ap_bssid,
+            bssid,
             SequenceControl::new(0),
         )
+    }
+
+    fn header_to_ap(&self, fc: u16, src_mac: MacAddr) -> MacHeader3Addr {
+        self.header_to_bssid(fc, src_mac, self.ap_bssid)
     }
     pub async fn then_beacon_is_received(&mut self, ssid: &str) {
         info!("Then the World receives a Beacon for '{}'", ssid);
@@ -349,10 +360,29 @@ impl ApWorld {
         packet_type: u8,
         body: &[u8],
     ) -> Vec<u8> {
+        self.build_eapol_frame_with_bssid(
+            self.ap_bssid,
+            client_mac,
+            frame_control,
+            version,
+            packet_type,
+            body,
+        )
+    }
+
+    pub(crate) fn build_eapol_frame_with_bssid(
+        &self,
+        bssid: MacAddr,
+        client_mac: MacAddr,
+        frame_control: u16,
+        version: u8,
+        packet_type: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
         use netsim_packets::{EapolHeader, LlcSnapHeader, control_field, sap};
 
         let mut frame = Vec::new();
-        let header = self.header_to_ap(frame_control, client_mac);
+        let header = self.header_to_bssid(frame_control, client_mac, bssid);
         frame.extend_from_slice(header.as_bytes());
 
         let llc = LlcSnapHeader::new(

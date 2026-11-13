@@ -28,6 +28,9 @@ use zerocopy::IntoBytes;
 use crate::ffi::{AesCcmDecrypt, AesCcmEncrypt};
 
 const CCMP_HDR_LEN: usize = 8;
+const FC_PROTECTED_BIT: u8 = 0x40;
+const CCMP_TK_LEN: usize = 16;
+const CCMP_MIC_LEN: usize = 8;
 
 #[derive(Debug)]
 pub(crate) struct SessionKeys {
@@ -122,51 +125,40 @@ impl SharedKeyStore {
     }
 
     pub fn try_encrypt(&self, ieee80211: &Ieee80211) -> Option<Vec<u8>> {
-        if !ieee80211.is_payload_bearing_data() {
+        if !ieee80211.is_payload_bearing_data() || ieee80211.is_eapol().unwrap_or(false) {
             return None;
         }
         let dest = ieee80211.get_destination();
         let is_group = dest.is_multicast() || dest.is_broadcast();
-
         let (tk, pn, key_id) = if is_group {
             let bssid = ieee80211.get_bssid()?;
             let gtks = self.gtks.read();
             let gtk = gtks.get(&bssid)?;
-            let pn = self.gtk_tx_pn.fetch_add(1, Ordering::SeqCst);
-            (gtk.to_vec(), pn, 1) // KeyID 1
+            (gtk.to_vec(), self.gtk_tx_pn.fetch_add(1, Ordering::SeqCst), 1)
         } else {
             let sessions = self.sessions.read();
             let session = sessions.get(&dest)?;
-            let pn = session.tx_pn.fetch_add(1, Ordering::SeqCst);
-            (session.tk.clone(), pn, 0) // KeyID 0
+            (session.tk.clone(), session.tx_pn.fetch_add(1, Ordering::SeqCst), 0)
         };
 
-        if tk.len() < 16 {
-            return None;
-        }
+        let tk = tk.get(..CCMP_TK_LEN)?;
 
         // CCMP Nonce (13 bytes): Priority(1: 0) || A2(6: Src/BSSID) || PN(6: MSB-first)
         // Note: pn.to_le_bytes() yields LSB at pn0; Nonce maps PN in big-endian order
         // [pn5..pn0] matching IEEE 802.11 CCMP / hostapd logic.
         let [pn0, pn1, pn2, pn3, pn4, pn5, ..] = pn.to_le_bytes();
-        let [a0, a1, a2, a3, a4, a5] = ieee80211.get_addr2().bytes; // A2 (Src/BSSID)
-        let nonce = [0 /* Priority */, a0, a1, a2, a3, a4, a5, pn5, pn4, pn3, pn2, pn1, pn0];
+        let nonce = ieee80211.get_nonce(&[pn5, pn4, pn3, pn2, pn1, pn0]);
 
         // The CCMP AAD explicitly requires the 'Protected' frame control bit to be
         // active. We must calculate the AAD against the final physical MAC byte
         // sequence!
         let mut final_fc_bytes = ieee80211.as_bytes().to_vec();
-        let fc_byte = final_fc_bytes.get_mut(1)?;
-        *fc_byte |= 0x40; // Force Protected Bit inside the temporary buffer
-        let final_ieee = Ieee80211::decode(&final_fc_bytes).ok()?;
-        let aad = final_ieee.get_aad();
+        *final_fc_bytes.get_mut(1)? |= FC_PROTECTED_BIT;
+        let aad = Ieee80211::decode(&final_fc_bytes).ok()?.get_aad();
 
         let payload = ieee80211.get_payload();
-
-        let mut ciphertext = Vec::with_capacity(payload.len() + 8);
-        let tk_slice = tk.get(..16)?;
-        let success = AesCcmEncrypt(tk_slice, &nonce, &aad, &payload, &mut ciphertext, 8);
-        if !success {
+        let mut ciphertext = Vec::with_capacity(payload.len() + CCMP_MIC_LEN);
+        if !AesCcmEncrypt(tk, &nonce, &aad, &payload, &mut ciphertext, CCMP_MIC_LEN) {
             return None;
         }
 
@@ -184,47 +176,32 @@ impl SharedKeyStore {
         new_packet.extend_from_slice(&ciphertext);
 
         // Set Protected Bit
-        let prot_byte = new_packet.get_mut(1)?;
-        *prot_byte |= 0x40;
+        *new_packet.get_mut(1)? |= FC_PROTECTED_BIT;
 
         Some(new_packet)
     }
 
     pub fn try_decrypt(&self, ieee80211: &Ieee80211) -> Option<Vec<u8>> {
-        // Decrypt if source is in sessions (Unicast from Station)
+        if !ieee80211.needs_decryption() {
+            return None;
+        }
         let src = ieee80211.get_source();
         let sessions = self.sessions.read();
-        let session = sessions.get(&src)?;
-        if session.tk.len() < 16 {
-            return None;
-        }
+        let tk = sessions.get(&src)?.tk.get(..CCMP_TK_LEN)?.to_vec();
+        drop(sessions);
 
-        if ieee80211.as_bytes().len() < ieee80211.hdr_length() + CCMP_HDR_LEN {
-            return None;
-        }
-
+        let hdr_len = ieee80211.hdr_length();
         // Extract Nonce from Frame (CCMP Header: PN0, PN1, Rsvd, KeyID, PN2..PN5)
         // Frame: Header || CCMP Header || Data || MIC
-        let hdr_len = ieee80211.hdr_length();
-        let &[pn0, pn1, _, _, pn2, pn3, pn4, pn5, ..] = ieee80211.as_bytes().get(hdr_len..)? else {
-            return None;
-        };
-
-        // CCMP Nonce: Priority(0) || A2(Src/STA) || PN(pn5..pn0)
-        let [a0, a1, a2, a3, a4, a5] = ieee80211.get_addr2().bytes; // A2 (Src/STA)
-        let nonce = [0 /* Priority */, a0, a1, a2, a3, a4, a5, pn5, pn4, pn3, pn2, pn1, pn0];
-
-        // Payload
         let data = ieee80211.as_bytes().get(hdr_len + CCMP_HDR_LEN..)?;
-        let aad = ieee80211.get_aad();
-
-        if data.len() < 8 {
+        if data.len() < CCMP_MIC_LEN {
             return None;
         }
-        let mut out_plain = Vec::with_capacity(data.len() - 8);
-        let tk_slice = session.tk.get(..16)?;
-        let success = AesCcmDecrypt(tk_slice, &nonce, &aad, data, &mut out_plain, 8);
-        if !success {
+        let nonce = ieee80211.get_nonce(&ieee80211.get_packet_number());
+        let aad = ieee80211.get_aad();
+
+        let mut out_plain = Vec::with_capacity(data.len() - CCMP_MIC_LEN);
+        if !AesCcmDecrypt(&tk, &nonce, &aad, data, &mut out_plain, CCMP_MIC_LEN) {
             error!(
                 code = crate::err::Code::CcmpDecryptFailed as u32,
                 "CCMP DECRYPT FAILED! hdr_len: {}, msg_len: {}, aad_len: {}",
@@ -235,14 +212,12 @@ impl SharedKeyStore {
             debug!("RAW FRAME TO DECRYPT (Hex): {:02X?}", ieee80211.as_bytes());
             return None;
         }
-        let plaintext = out_plain;
 
-        let mut new_packet = Vec::new();
+        let mut new_packet = Vec::with_capacity(hdr_len + out_plain.len());
         new_packet.extend_from_slice(ieee80211.as_bytes().get(..hdr_len)?);
-        new_packet.extend_from_slice(&plaintext);
+        new_packet.extend_from_slice(&out_plain);
 
-        let prot_byte = new_packet.get_mut(1)?;
-        *prot_byte &= !0x40; // Clear protected bit
+        *new_packet.get_mut(1)? &= !FC_PROTECTED_BIT;
         Some(new_packet)
     }
 }
@@ -282,6 +257,8 @@ mod tests {
         management_subtype,
     };
 
+    const MIN_ETHERNET_LEN: usize = 60;
+
     fn create_dummy_ethernet(src: &[u8; 6], dst: &[u8; 6], payload: &[u8]) -> Vec<u8> {
         let dst_mac = netsim_packets::MacAddr::new(*dst);
         let src_mac = netsim_packets::MacAddr::new(*src);
@@ -289,8 +266,8 @@ mod tests {
             netsim_packets::EthernetFrame::new(dst_mac, src_mac, netsim_packets::ether_type::IPV4);
         let mut bytes = frame.as_bytes().to_vec();
         bytes.extend_from_slice(payload);
-        if bytes.len() < 60 {
-            bytes.resize(60, 0);
+        if bytes.len() < MIN_ETHERNET_LEN {
+            bytes.resize(MIN_ETHERNET_LEN, 0);
         }
         bytes
     }
@@ -444,14 +421,24 @@ mod tests {
         assert!(decoded_unicast.needs_decryption());
     }
 
-    #[test]
-    fn test_try_decrypt_corrupted_ciphertext_records_error_stats() {
+    fn try_decrypt_with_error_stats(
+        store: &SharedKeyStore,
+        frame: &Ieee80211,
+    ) -> (Option<Vec<u8>>, Vec<(u32, u32)>) {
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use tracing_subscriber::layer::SubscriberExt;
 
-        use crate::err::Code;
+        let table = Arc::new(ErrorStatsTable::new());
+        let subscriber =
+            tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
+        let decrypted = tracing::subscriber::with_default(subscriber, || store.try_decrypt(frame));
+        (decrypted, table.snapshot())
+    }
 
-        const PROTECTED_FC_BIT: u8 = 0x40;
+    #[test]
+    fn test_try_decrypt_corrupted_ciphertext_records_error_stats() {
+        use crate::err::Code;
 
         // Given
         let store = SharedKeyStore::new();
@@ -469,20 +456,56 @@ mod tests {
         )
         .expect("create ToAp 802.11 data");
         let mut raw = to_ap_data.as_bytes().to_vec();
-        raw[1] |= PROTECTED_FC_BIT;
+        raw[1] |= FC_PROTECTED_BIT;
         let corrupted = Ieee80211::decode(&raw).expect("decode forged protected frame");
 
-        let table = Arc::new(ErrorStatsTable::new());
-        let subscriber =
-            tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
-
         // When
-        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
-        let decrypted =
-            tracing::subscriber::with_default(subscriber, || store.try_decrypt(&corrupted));
+        let (decrypted, error_stats) = try_decrypt_with_error_stats(&store, &corrupted);
 
         // Then
         assert!(decrypted.is_none());
-        assert_eq!(table.snapshot(), vec![(Code::CcmpDecryptFailed as u32, 1)]);
+        assert_eq!(error_stats, vec![(Code::CcmpDecryptFailed as u32, 1)]);
+    }
+
+    const TEST_BSSID_1: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    const TEST_STA_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x55]);
+
+    #[test]
+    fn test_try_encrypt_skips_eapol_frames() {
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_1);
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_1);
+        store.add_session(TEST_STA_MAC, vec![0x42; CCMP_TK_LEN]);
+
+        let eth_type = netsim_packets::ether_type::EAPOL;
+        let mut eapol_bytes =
+            netsim_packets::EthernetFrame::new(TEST_STA_MAC, TEST_BSSID_1, eth_type)
+                .as_bytes()
+                .to_vec();
+        eapol_bytes.resize(MIN_ETHERNET_LEN, 0);
+        let dir = netsim_packets::FrameDirection::FromAp;
+        let eapol_frame = Ieee80211::from_ieee8023(&eapol_bytes, TEST_BSSID_1, dir, 1).unwrap();
+        assert!(store.try_encrypt(&eapol_frame).is_none());
+    }
+
+    #[test]
+    fn test_try_decrypt_skips_unprotected_frames() {
+        // Given
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_1);
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_1);
+        store.add_session(TEST_STA_MAC, vec![0x42; CCMP_TK_LEN]);
+
+        let eth_plain =
+            create_dummy_ethernet(&TEST_STA_MAC.bytes, &TEST_BSSID_1.bytes, b"PlaintextUplink");
+        let dir = netsim_packets::FrameDirection::ToAp;
+        let plain_to_ap = Ieee80211::from_ieee8023(&eth_plain, TEST_BSSID_1, dir, 1).unwrap();
+
+        // When
+        let (decrypted, error_stats) = try_decrypt_with_error_stats(&store, &plain_to_ap);
+
+        // Then
+        assert!(decrypted.is_none());
+        assert!(error_stats.is_empty());
     }
 }
