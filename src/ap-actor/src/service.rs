@@ -120,8 +120,7 @@ impl ActorService for ApActor {
                     continue;
                 }
                 ap_state.clear_station_state(&mac);
-                self.shared_keys.remove_session(&mac);
-                self.shared_keys.remove_station_bssid(&mac);
+                self.shared_keys.remove_station_for_bssid(&mac, &ap_state.config.bssid);
                 send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
             }
         }
@@ -139,27 +138,7 @@ impl ActorService for ApActor {
         _: &mut DynContext<Self>,
     ) -> Result<(), Self::Error> {
         if let Some(state) = self.aps.remove(&id) {
-            let bssid = state.config.bssid;
-            self.shared_keys.bssids.write().remove(&bssid);
-            self.shared_keys.gtks.write().remove(&bssid);
-
-            // Find and remove all stations associated with the deleted BSSID
-            let mut station_bssids = self.shared_keys.station_bssids.write();
-            let mut stations_to_remove = Vec::new();
-            station_bssids.retain(|sta, v| {
-                let matched = *v == bssid;
-                if matched {
-                    stations_to_remove.push(*sta);
-                }
-                !matched
-            });
-
-            // Remove their session keys
-            let mut sessions = self.shared_keys.sessions.write();
-            for sta in &stations_to_remove {
-                sessions.remove(sta);
-            }
-
+            self.shared_keys.remove_bssid(&state.config.bssid);
             info!("Deleted AP with ID: {}", id);
         } else {
             warn!(
@@ -214,8 +193,7 @@ impl ActorService for ApActor {
                 if ap_state.associations.contains(&mac) {
                     info!("ApActor: Force disconnecting MAC {} from AP {}", mac, id);
                     ap_state.clear_station_state(&mac);
-                    self.shared_keys.remove_session(&mac);
-                    self.shared_keys.remove_station_bssid(&mac);
+                    self.shared_keys.remove_station_for_bssid(&mac, &ap_state.config.bssid);
                     send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
                 } else {
                     warn!(

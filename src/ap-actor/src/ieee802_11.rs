@@ -302,7 +302,7 @@ impl Ieee80211Manager {
             // session state (e.g., from a previous connection that disconnected
             // without sending a Deauth frame).
             ap.clear_station_state(&src);
-            shared_keys.remove_session(&src);
+            shared_keys.remove_station_for_bssid(&src, &ap.config.bssid);
         }
 
         // SAE (Algorithm 3)
@@ -523,7 +523,7 @@ impl Ieee80211Manager {
         ap.wpa_sessions.remove(&src);
         ap.eap_sessions.remove(&src);
         ap.purge_delayed_frames(&src);
-        shared_keys.remove_session(&src);
+        shared_keys.associate_station(src, ap.config.bssid);
 
         // Init WPA if configured
         if let Some(passphrase) = &ap.config.wpa_passphrase {
@@ -631,7 +631,7 @@ impl Ieee80211Manager {
         let src = frame.get_source();
         info!("ApActor: Received Deauth/Disassoc from {}", src);
         ap.clear_station_state(&src);
-        shared_keys.remove_session(&src);
+        shared_keys.remove_station_for_bssid(&src, &ap.config.bssid);
         Ok(vec![])
     }
 
@@ -798,7 +798,7 @@ impl Ieee80211Manager {
                         info!("ApActor: Installing PTK.");
                         if key_index == 0 {
                             info!("ApActor: Installing PTK for {} cipher={}", src, cipher);
-                            shared_keys.add_session(src, key);
+                            shared_keys.authorize_station(src, ap.config.bssid, key);
                         }
                     }
                 }
@@ -813,6 +813,10 @@ impl Ieee80211Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::CCMP_TK_LEN;
+
+    const AUTH_FC: u16 = 0x00B0;
+    const MIN_ETHERNET_LEN: usize = 60;
 
     fn extract_tsf(frame: &[u8]) -> u64 {
         let (fixed, _) = BeaconFixedFields::read_from_prefix(&frame[24..])
@@ -997,5 +1001,54 @@ mod tests {
         // Then
         assert!(out.is_empty());
         assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_handle_auth_seq1_clears_only_matching_bssid_session() {
+        use netsim_packets::{EthernetFrame, FrameDirection, MacAddr};
+        let b1 = MacAddr::new([2, 0, 0, 0, 0, 1]);
+        let b2 = MacAddr::new([2, 0, 0, 0, 0, 2]);
+        let sta1 = MacAddr::new([2, 0, 0, 0, 0, 0x55]);
+        let sta2 = MacAddr::new([2, 0, 0, 0, 0, 0x56]);
+        let auth_seq1 = |bssid, sta, seq| {
+            let hdr = MacHeader3Addr::new(FrameControl::new(AUTH_FC), 0, bssid, sta, bssid, seq);
+            let fix = AuthenticationFixedFields {
+                algorithm: U16::ZERO,
+                sequence: 1.into(),
+                status: U16::ZERO,
+            };
+            [hdr.as_bytes(), fix.as_bytes()].concat()
+        };
+        let downlink_data = |bssid, sta| {
+            let mut eth = EthernetFrame::new(sta, bssid, netsim_packets::ether_type::IPV4)
+                .as_bytes()
+                .to_vec();
+            eth.resize(MIN_ETHERNET_LEN, 0);
+            Ieee80211::from_ieee8023(&eth, bssid, FrameDirection::FromAp, 1).unwrap()
+        };
+
+        // Given sta1 authorized on b1 and sta2 authorized on b2
+        let mut mgr = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.config.bssid = b2;
+        let keys = SharedKeyStore::new();
+        keys.add_bssid(b1);
+        keys.add_bssid(b2);
+        keys.associate_station(sta1, b1);
+        keys.authorize_station(sta1, b1, vec![0x42; CCMP_TK_LEN]);
+        keys.associate_station(sta2, b2);
+        keys.authorize_station(sta2, b2, vec![0x22; CCMP_TK_LEN]);
+
+        // When AP b2 handles Auth seq 1 from sta1 (mismatched BSSID) and sta2 (matching BSSID)
+        let raw1 = auth_seq1(b2, sta1, ap.next_seq_control());
+        mgr.handle_auth(&mut ap, &Ieee80211::decode(&raw1).unwrap(), &raw1, &keys).unwrap();
+        let raw2 = auth_seq1(b2, sta2, ap.next_seq_control());
+        mgr.handle_auth(&mut ap, &Ieee80211::decode(&raw2).unwrap(), &raw2, &keys).unwrap();
+
+        // Then sta1's session on b1 stays intact while sta2's matching b2 session is cleared
+        assert_eq!(keys.get_station_bssid(&sta1), Some(b1));
+        assert!(keys.try_encrypt(&downlink_data(b1, sta1)).is_some());
+        assert!(keys.get_station_bssid(&sta2).is_none());
+        assert!(keys.try_encrypt(&downlink_data(b2, sta2)).is_none());
     }
 }

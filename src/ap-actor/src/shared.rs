@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -29,40 +29,48 @@ use crate::ffi::{AesCcmDecrypt, AesCcmEncrypt};
 
 const CCMP_HDR_LEN: usize = 8;
 const FC_PROTECTED_BIT: u8 = 0x40;
-const CCMP_TK_LEN: usize = 16;
+pub(crate) const CCMP_TK_LEN: usize = 16;
 const CCMP_MIC_LEN: usize = 8;
 
 #[derive(Debug)]
-pub(crate) struct SessionKeys {
+struct SessionKeys {
     tk: Vec<u8>,
     tx_pn: AtomicU64,
 }
 
-impl Default for SessionKeys {
-    fn default() -> Self {
-        Self { tk: Vec::new(), tx_pn: AtomicU64::new(1) }
+#[derive(Debug, Default)]
+struct StationState {
+    bssid: Option<MacAddress>,
+    associated: bool,
+    session: Option<Arc<SessionKeys>>,
+}
+
+impl StationState {
+    fn session_for(&self, bssid: Option<MacAddress>) -> Option<&SessionKeys> {
+        // `bssid: None` only occurs for test-only `add_session` entries.
+        self.session.as_deref().filter(|_| self.bssid.is_none_or(|b| bssid == Some(b)))
     }
+}
+
+#[derive(Debug, Default)]
+struct KeyStoreState {
+    stations: HashMap<MacAddress, StationState>,
+    gtks: HashMap<MacAddress, [u8; 16]>,
 }
 
 #[derive(Clone, Debug)]
 pub struct SharedKeyStore {
     // Set of all active AP BSSIDs
-    pub bssids: Arc<RwLock<std::collections::HashSet<MacAddress>>>,
-    // Map of Station Address -> Connected BSSID
-    pub(crate) station_bssids: Arc<RwLock<HashMap<MacAddress, MacAddress>>>,
-    // Map of Station Address -> SessionKeys
-    pub(crate) sessions: Arc<RwLock<HashMap<MacAddress, Arc<SessionKeys>>>>,
-    pub(crate) gtks: Arc<RwLock<HashMap<MacAddress, [u8; 16]>>>,
+    pub bssids: Arc<RwLock<HashSet<MacAddress>>>,
+    state: Arc<RwLock<KeyStoreState>>,
     gtk_tx_pn: Arc<AtomicU64>,
 }
 
 impl Default for SharedKeyStore {
     fn default() -> Self {
         Self {
-            bssids: Arc::new(RwLock::new(std::collections::HashSet::new())),
-            station_bssids: Arc::new(RwLock::new(HashMap::new())),
-            sessions: Arc::new(RwLock::new(HashMap::new())),
-            gtks: Arc::new(RwLock::new(HashMap::new())),
+            bssids: Arc::default(),
+            state: Arc::default(),
             gtk_tx_pn: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -81,47 +89,74 @@ impl SharedKeyStore {
         self.bssids.read().contains(bssid)
     }
 
+    /// Records a candidate BSSID for `sta_addr` before association; an associated entry
+    /// keeps its associated BSSID.
     pub fn set_station_bssid(&self, sta_addr: MacAddress, bssid: MacAddress) {
-        self.station_bssids.write().insert(sta_addr, bssid);
+        let mut s = self.state.write();
+        let e = s.stations.entry(sta_addr).or_default();
+        if !e.associated {
+            e.bssid = Some(bssid);
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn has_station(&self, addr: &MacAddress) -> bool {
+        self.state.read().stations.contains_key(addr)
     }
 
     pub fn get_station_bssid(&self, sta_addr: &MacAddress) -> Option<MacAddress> {
-        self.station_bssids.read().get(sta_addr).copied()
+        self.state.read().stations.get(sta_addr).and_then(|e| e.bssid)
     }
 
+    pub(crate) fn associate_station(&self, sta: MacAddress, bssid: MacAddress) {
+        let st = StationState { bssid: Some(bssid), associated: true, ..Default::default() };
+        self.state.write().stations.insert(sta, st);
+    }
+
+    pub(crate) fn authorize_station(&self, sta: MacAddress, bssid: MacAddress, tk: Vec<u8>) {
+        let mut s = self.state.write();
+        let Some(entry) =
+            s.stations.get_mut(&sta).filter(|e| e.associated && e.bssid == Some(bssid))
+        else {
+            debug!(%sta, %bssid, "ignoring authorize_station for unassociated/mismatched");
+            return;
+        };
+        entry.session = Some(Arc::new(SessionKeys { tk, tx_pn: AtomicU64::new(1) }));
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_session(&self, sta_addr: MacAddress, tk: Vec<u8>) {
-        let mut sessions = self.sessions.write();
-        sessions.insert(sta_addr, Arc::new(SessionKeys { tk, tx_pn: AtomicU64::new(1) }));
+        let mut s = self.state.write();
+        let entry = s.stations.entry(sta_addr).or_default();
+        entry.session = Some(Arc::new(SessionKeys { tk, tx_pn: AtomicU64::new(1) }));
     }
 
     pub fn get_gtk(&self, bssid: &MacAddress) -> Option<[u8; 16]> {
-        self.gtks.read().get(bssid).copied()
+        self.state.read().gtks.get(bssid).copied()
     }
 
     pub(crate) fn set_gtk(&self, bssid: MacAddress, gtk: [u8; 16]) {
-        self.gtks.write().insert(bssid, gtk);
+        self.state.write().gtks.insert(bssid, gtk);
     }
 
-    pub(crate) fn remove_session(&self, sta_addr: &MacAddress) {
-        let mut sessions = self.sessions.write();
-        sessions.remove(sta_addr);
+    pub(crate) fn remove_station_for_bssid(&self, sta_addr: &MacAddress, bssid: &MacAddress) {
+        let mut state = self.state.write();
+        if state.stations.get(sta_addr).is_some_and(|s| s.bssid == Some(*bssid)) {
+            state.stations.remove(sta_addr);
+        }
     }
 
-    pub(crate) fn remove_station_bssid(&self, sta_addr: &MacAddress) {
-        self.station_bssids.write().remove(sta_addr);
+    pub(crate) fn remove_bssid(&self, bssid: &MacAddress) {
+        self.bssids.write().remove(bssid);
+        let state = &mut *self.state.write();
+        state.gtks.remove(bssid);
+        state.stations.retain(|_, s| s.bssid != Some(*bssid));
     }
 
     pub(crate) fn reset(&self, default_bssid: MacAddress) {
-        self.station_bssids.write().clear();
-        self.sessions.write().clear();
-        {
-            let mut gtks = self.gtks.write();
-            gtks.clear();
-            self.gtk_tx_pn.store(1, Ordering::SeqCst);
-        }
-        let mut bssids = self.bssids.write();
-        bssids.clear();
-        bssids.insert(default_bssid);
+        *self.bssids.write() = HashSet::from([default_bssid]);
+        self.gtk_tx_pn.store(1, Ordering::SeqCst);
+        *self.state.write() = KeyStoreState::default();
     }
 
     pub fn try_encrypt(&self, ieee80211: &Ieee80211) -> Option<Vec<u8>> {
@@ -130,16 +165,15 @@ impl SharedKeyStore {
         }
         let dest = ieee80211.get_destination();
         let is_group = dest.is_multicast() || dest.is_broadcast();
+        let state = self.state.read();
         let (tk, pn, key_id) = if is_group {
-            let bssid = ieee80211.get_bssid()?;
-            let gtks = self.gtks.read();
-            let gtk = gtks.get(&bssid)?;
+            let gtk = state.gtks.get(&ieee80211.get_bssid()?)?;
             (gtk.to_vec(), self.gtk_tx_pn.fetch_add(1, Ordering::SeqCst), 1)
         } else {
-            let sessions = self.sessions.read();
-            let session = sessions.get(&dest)?;
+            let session = state.stations.get(&dest)?.session_for(ieee80211.get_bssid())?;
             (session.tk.clone(), session.tx_pn.fetch_add(1, Ordering::SeqCst), 0)
         };
+        drop(state);
 
         let tk = tk.get(..CCMP_TK_LEN)?;
 
@@ -186,9 +220,10 @@ impl SharedKeyStore {
             return None;
         }
         let src = ieee80211.get_source();
-        let sessions = self.sessions.read();
-        let tk = sessions.get(&src)?.tk.get(..CCMP_TK_LEN)?.to_vec();
-        drop(sessions);
+        let state = self.state.read();
+        let session = state.stations.get(&src)?.session_for(ieee80211.get_bssid())?;
+        let tk = session.tk.get(..CCMP_TK_LEN)?.to_vec();
+        drop(state);
 
         let hdr_len = ieee80211.hdr_length();
         // Extract Nonce from Frame (CCMP Header: PN0, PN1, Rsvd, KeyID, PN2..PN5)
@@ -248,7 +283,7 @@ mod tests {
         assert!(store.get_station_bssid(&sta).is_none());
         assert!(store.get_gtk(&default_bssid).is_none());
         assert!(store.get_gtk(&other_bssid).is_none());
-        assert!(store.sessions.read().is_empty());
+        assert!(store.state.read().stations.is_empty());
         assert_eq!(store.gtk_tx_pn.load(Ordering::SeqCst), 1);
     }
 
@@ -468,7 +503,182 @@ mod tests {
     }
 
     const TEST_BSSID_1: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    const TEST_BSSID_2: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
     const TEST_STA_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x55]);
+    const TEST_STA_MAC_2: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x66]);
+
+    fn dummy_from_ap_frame(bssid: MacAddress, dst: MacAddress, seq: u16, body: &[u8]) -> Ieee80211 {
+        let eth = bytes::Bytes::from(create_dummy_ethernet(&bssid.bytes, &dst.bytes, body));
+        Ieee80211::from_ieee8023(&eth, bssid, netsim_packets::FrameDirection::FromAp, seq).unwrap()
+    }
+
+    fn associated_store() -> SharedKeyStore {
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_1);
+        store.add_bssid(TEST_BSSID_2);
+        store.associate_station(TEST_STA_MAC, TEST_BSSID_1);
+        store
+    }
+
+    #[test]
+    fn test_remove_station_for_bssid_removes_only_matching_bssid() {
+        // Given
+        let s = associated_store();
+
+        // When
+        s.remove_station_for_bssid(&TEST_STA_MAC, &TEST_BSSID_2);
+
+        // Then
+        assert_eq!(s.get_station_bssid(&TEST_STA_MAC), Some(TEST_BSSID_1));
+
+        // When
+        s.remove_station_for_bssid(&TEST_STA_MAC, &TEST_BSSID_1);
+
+        // Then
+        assert!(!s.has_station(&TEST_STA_MAC));
+        assert_eq!(s.get_station_bssid(&TEST_STA_MAC), None);
+    }
+
+    #[test]
+    fn test_authorize_station_ignores_unassociated_station() {
+        // Given
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_1);
+
+        // When
+        store.authorize_station(TEST_STA_MAC, TEST_BSSID_1, vec![0x42; CCMP_TK_LEN]);
+
+        // Then
+        assert!(
+            store.try_encrypt(&dummy_from_ap_frame(TEST_BSSID_1, TEST_STA_MAC, 1, b"x")).is_none()
+        );
+
+        // When
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_1);
+        store.authorize_station(TEST_STA_MAC, TEST_BSSID_1, vec![0x42; CCMP_TK_LEN]);
+
+        // Then
+        assert!(
+            store.try_encrypt(&dummy_from_ap_frame(TEST_BSSID_1, TEST_STA_MAC, 1, b"x")).is_none()
+        );
+    }
+
+    #[test]
+    fn test_authorize_station_ignores_mismatched_bssid() {
+        // Given
+        let store = associated_store();
+
+        // When
+        store.authorize_station(TEST_STA_MAC, TEST_BSSID_2, vec![0x42; CCMP_TK_LEN]);
+
+        // Then
+        assert!(
+            store.try_encrypt(&dummy_from_ap_frame(TEST_BSSID_1, TEST_STA_MAC, 1, b"x")).is_none()
+        );
+
+        // When
+        store.authorize_station(TEST_STA_MAC, TEST_BSSID_1, vec![0x11; CCMP_TK_LEN]);
+
+        // Then
+        assert!(
+            store.try_encrypt(&dummy_from_ap_frame(TEST_BSSID_1, TEST_STA_MAC, 1, b"x")).is_some()
+        );
+    }
+
+    // Guards the wifi-actor test seam (`add_session` installs `bssid: None`).
+    #[test]
+    fn test_add_session_supports_unassociated_decrypt() {
+        // Given
+        let enc_store = associated_store();
+        enc_store.authorize_station(TEST_STA_MAC, TEST_BSSID_1, vec![0x42; CCMP_TK_LEN]);
+        let plain = dummy_from_ap_frame(TEST_BSSID_1, TEST_STA_MAC, 1, b"StandAlone");
+        let enc = Ieee80211::decode(&enc_store.try_encrypt(&plain).expect("encrypt")).unwrap();
+        let dec = SharedKeyStore::new();
+
+        // When
+        dec.add_session(enc.get_source(), vec![0x42; CCMP_TK_LEN]);
+
+        // Then
+        assert!(dec.get_station_bssid(&enc.get_source()).is_none());
+        assert!(dec.try_decrypt(&enc).is_some());
+    }
+
+    #[test]
+    fn test_set_station_bssid_does_not_clobber_associated_station() {
+        // Given
+        let s = associated_store();
+
+        // When
+        s.set_station_bssid(TEST_STA_MAC_2, TEST_BSSID_2);
+
+        // Then
+        assert_eq!(s.get_station_bssid(&TEST_STA_MAC_2), Some(TEST_BSSID_2));
+
+        // When
+        s.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
+
+        // Then
+        assert_eq!(s.get_station_bssid(&TEST_STA_MAC), Some(TEST_BSSID_1));
+    }
+
+    #[test]
+    fn test_remove_bssid_clears_only_its_stations_and_gtk() {
+        // Given
+        let s = SharedKeyStore::new();
+        s.add_bssid(TEST_BSSID_1);
+        s.add_bssid(TEST_BSSID_2);
+        s.associate_station(TEST_STA_MAC, TEST_BSSID_2);
+        s.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
+        s.set_gtk(TEST_BSSID_2, [0x22; 16]);
+
+        // When
+        s.remove_bssid(&TEST_BSSID_2);
+
+        // Then
+        assert!(!s.has_station(&TEST_STA_MAC));
+        assert!(s.has_station(&TEST_STA_MAC_2));
+        assert!(s.get_gtk(&TEST_BSSID_2).is_none());
+    }
+
+    #[test]
+    fn test_session_for_rejects_mismatched_bssid_on_encrypt_and_decrypt() {
+        use crate::err::Code;
+
+        // Given
+        let store = associated_store();
+        store.authorize_station(TEST_STA_MAC, TEST_BSSID_1, vec![0x11; CCMP_TK_LEN]);
+        let eth = create_dummy_ethernet(&TEST_STA_MAC.bytes, &TEST_BSSID_2.bytes, b"ToApPayload");
+        let make_protected_to_ap = |bssid: MacAddress, seq: u16| {
+            let frame = Ieee80211::from_ieee8023(
+                &bytes::Bytes::from(eth.clone()),
+                bssid,
+                netsim_packets::FrameDirection::ToAp,
+                seq,
+            )
+            .expect("create ToAp 802.11");
+            let mut raw = frame.as_bytes().to_vec();
+            raw[1] |= FC_PROTECTED_BIT;
+            Ieee80211::decode(&raw).expect("decode protected ToAp frame")
+        };
+        let to_ap_bssid1 = make_protected_to_ap(TEST_BSSID_1, 3);
+        let to_ap_bssid2 = make_protected_to_ap(TEST_BSSID_2, 4);
+
+        // When
+        let enc_match =
+            store.try_encrypt(&dummy_from_ap_frame(TEST_BSSID_1, TEST_STA_MAC, 1, b"ok"));
+        let enc_mismatch =
+            store.try_encrypt(&dummy_from_ap_frame(TEST_BSSID_2, TEST_STA_MAC, 2, b"no"));
+        let (dec_match, stats_match) = try_decrypt_with_error_stats(&store, &to_ap_bssid1);
+        let (dec_mismatch, stats_mismatch) = try_decrypt_with_error_stats(&store, &to_ap_bssid2);
+
+        // Then
+        assert!(enc_match.is_some());
+        assert!(enc_mismatch.is_none());
+        assert!(dec_match.is_none());
+        assert_eq!(stats_match, vec![(Code::CcmpDecryptFailed as u32, 1)]);
+        assert!(dec_mismatch.is_none());
+        assert!(stats_mismatch.is_empty());
+    }
 
     #[test]
     fn test_try_encrypt_skips_eapol_frames() {
