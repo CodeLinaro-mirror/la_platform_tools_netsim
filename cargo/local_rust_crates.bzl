@@ -97,6 +97,7 @@ _CRATES = {
     "ipnet": ("2.12.2", "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"),
     "itoa": ("1.0.18", "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"),
     "jiff": ("0.2.32", "961d16382652bfdd8c6f68b223b26a8c93e0d475c672f414411db31c6c5c900e"),
+    "jiff-tzdb": ("0.1.8", "142bd39932ad231f10513df9ab62661fead8719872150b7ad02a2df79f4e141e"),
     "lazy_static": ("1.5.0", "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"),
     "libc": ("0.2.189", "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"),
     "libz-sys": ("1.1.29", "85bc9657773828b90eeb625adff10eeac83cc21bbfd8e23a03eaa8a33c9e28d9"),
@@ -178,7 +179,7 @@ _CRATES = {
     "thiserror-impl": ("2.0.18", "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"),
     "thread_local": ("1.1.10", "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"),
     "tinystr": ("0.8.4", "b1e27c91459209c2986af3dcf603a5a74a4368754ce37414f59acc971167f643"),
-    "tokio": ("1.53.1", "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed"),
+    "tokio": ("1.54.1", "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"),
     "tokio-macros": ("2.7.1", "6328af13490e73a9b4694030fafd93f8c8c6a9dede33e821c3fc63eddf8042ba"),
     "tokio-stream": ("0.1.19", "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"),
     "tokio-util": ("0.7.19", "494815d09bf52b5548659851081238f0ca39ff638363907596da739561c62c52"),
@@ -284,8 +285,8 @@ def _lrc_impl(module_ctx):
 
     # 1. Custom Path Crates
     _CUSTOM_PATH_CRATES = [
-        struct(name = "getrandom_v0_2", path = "/".join([workspace_root, "external", "rust", "android-crates-io-pinned", "crates", "getrandom"])),
-        struct(name = "pica", path = workspace_root + "/third_party/rust/crates/pica"),
+        struct(name = "getrandom_v0_2", path = "/".join([workspace_root, "external", "rust", "android-crates-io", "extra_versions", "crates", "getrandom"])),
+        struct(name = "pica", path = workspace_root + "/external/rust/pica"),
         struct(name = "protobuf-rust", path = android_crates_io + "/protobuf"),
     ]
 
@@ -317,7 +318,7 @@ def _lrc_impl(module_ctx):
 
     local_repository(
         name = "casimir",
-        path = "{}/packages/modules/Nfc/libnfc-nci/tools/casimir".format(workspace_root),
+        path = "{}/external/rust/casimir".format(workspace_root),
     )
     local_repository(
         name = "rootcanal",

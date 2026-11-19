@@ -16,6 +16,9 @@ use netsim_model::RegistrationStatus;
 
 use crate::{common::constants::*, steps::*, world::World};
 
+const FORMATTED_CALLER_NUMBER: &str = "+1 (650) 555-1234";
+const NORMALIZED_CALLER_NUMBER: &str = "16505551234";
+
 // Scenario: Emergency Call
 //   Given a modem "A"
 //   When AT command "ATD911@;" is sent to "A"
@@ -235,15 +238,54 @@ fn test_external_incoming_call() {
     world.assert_idle("A");
 }
 
+// Scenario: External incoming call with formatted phone number
+//   Given a modem "A" with number TEST_PHONE_NUMBER_LONG_A
+//   When external call from "+1 (650) 555-1234" matches "A"
+//   Then response from "A" is "RING"
+//   And response from "A" contains '+CLIP: "16505551234",145,,,,0'
+//   When time advances > 30s (call ring timeout)
+//   Then check "A" is idle
+#[test]
+fn test_incoming_call_formatted_phone_number() {
+    let mut world = World::new();
+    world.given_modem_with_number("A", TEST_PHONE_NUMBER_LONG_A);
+
+    // Enable CLIP
+    world.send_and_expect_ok("A", "AT+CLIP=1");
+
+    // Inject call with formatted number
+    when_incoming_call_received(&mut world, "A", FORMATTED_CALLER_NUMBER);
+
+    // Expect RING
+    world.then_response_is("A", "RING");
+    // Expect +CLIP with stripped international number and TOA 145
+    world.then_response_contains(
+        "A",
+        &format!("+CLIP: \"{NORMALIZED_CALLER_NUMBER}\",{TOA_INTERNATIONAL}"),
+    );
+
+    // Verify call state (Incoming)
+    world.assert_clcc(
+        "A",
+        &[&format!("+CLCC: 1,1,4,0,0,{NORMALIZED_CALLER_NUMBER},{TOA_INTERNATIONAL}")],
+    );
+
+    // Wait for timeout
+    world.when_time_advances_ms(30100);
+
+    // Call should be gone
+    world.assert_idle("A");
+}
+
 // Scenario: External Call Control (Answer/Hangup)
 //   Given a modem "A"
 //   When AT command "ATD123;" is sent to "A"
 //   Then response from "A" is "OK"
 //   When external answer triggered for "A"
-//   Then response from "A" is "OK" (representing CONNECT)
+//   Then response from "A" is "RING"
 //   And check call state is Active
 //   When external hangup triggered for "A"
-//   Then response from "A" is "RING"
+//   Then response from "A" is "NO CARRIER"
 //   And check call state is Idle
 #[test]
 fn test_external_call_control() {
@@ -255,7 +297,8 @@ fn test_external_call_control() {
 
     // Remote Answer
     when_external_call_answered(&mut world, "A");
-    world.then_response_is("A", "OK");
+    world.then_response_is("A", "RING");
+    world.then_no_response("A");
 
     // Verify Active
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{CALL_PEER_EXT},{}", TOA_NATIONAL)]);
@@ -273,7 +316,7 @@ fn test_external_call_control() {
 //   When AT command "ATD123;" is sent to "A"
 //   Then response from "A" is "OK"
 //   When external answer triggered
-//   Then response from "A" is "OK"
+//   Then response from "A" is "RING"
 //   When external hold (on) triggered
 //   Then AT+CLCC indicates Held (State 1)
 //   When external hold (off) triggered
@@ -286,7 +329,8 @@ fn test_external_call_hold() {
     // Dial and Answer to get Active call
     world.send_and_expect_ok("A", &format!("ATD{CALL_PEER_EXT};"));
     when_external_call_answered(&mut world, "A");
-    world.then_response_is("A", "OK");
+    world.then_response_is("A", "RING");
+    world.then_no_response("A");
 
     // Hold ON
     when_external_call_held(&mut world, "A", true);
@@ -299,6 +343,38 @@ fn test_external_call_hold() {
 
     // Check State (Active = 0)
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{CALL_PEER_EXT},{}", TOA_NATIONAL)]);
+}
+
+#[test]
+fn test_external_call_answered_ignores_incoming_mt_call() {
+    let mut world = World::new();
+    world.given_modem_with_number("A", TEST_PHONE_NUMBER_LONG_A);
+    world.send_and_expect_ok("A", "AT+CLIP=1");
+
+    when_incoming_call_received(&mut world, "A", TEST_PHONE_NUMBER);
+    world.then_response_is("A", "RING");
+    world.then_response_contains("A", &format!("+CLIP: \"{TEST_PHONE_NUMBER}\",{TOA_NATIONAL}"));
+
+    when_external_call_answered(&mut world, "A");
+    world.then_no_response("A");
+    world.assert_clcc("A", &[&format!("+CLCC: 1,1,4,0,0,{TEST_PHONE_NUMBER},{TOA_NATIONAL}")]);
+}
+
+#[test]
+fn test_goldfish_37_external_call_answered_emits_cr_ring() {
+    let mut world = World::new();
+    world.given_goldfish_37_modem("A");
+    let (id_a, _) = world.get_modem("A");
+    world
+        .manager
+        .get_modem_mut(id_a)
+        .unwrap()
+        .set_voice_registration(RegistrationStatus::RegisteredHome);
+
+    world.send_and_expect_ok("A", &format!("ATD{CALL_PEER_EXT};"));
+    when_external_call_answered(&mut world, "A");
+    world.then_response_is("A", "RING");
+    world.then_no_response("A");
 }
 
 #[test]
