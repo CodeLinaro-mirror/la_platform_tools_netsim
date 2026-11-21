@@ -691,6 +691,13 @@ impl Ieee80211Manager {
         }
 
         let src = ieee80211_frame.get_source();
+        if ieee80211_frame.needs_decryption()
+            || !ieee80211_frame.is_to_ap()
+            || ieee80211_frame.get_bssid() != Some(ap.config.bssid)
+            || !ap.associations.contains(&src)
+        {
+            return Ok(vec![]);
+        }
         info!("ApActor: Received EAPOL frame from src={}", src);
         let frame_payload = ieee80211_frame.get_payload();
         let Some(payload) = frame_payload.get(std::mem::size_of::<LlcSnapHeader>()..) else {
@@ -813,7 +820,7 @@ impl Ieee80211Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::CCMP_TK_LEN;
+    use crate::shared::{CCMP_TK_LEN, FC_PROTECTED_BIT};
 
     const AUTH_FC: u16 = 0x00B0;
     const MIN_ETHERNET_LEN: usize = 60;
@@ -1050,5 +1057,33 @@ mod tests {
         assert!(keys.try_encrypt(&downlink_data(b1, sta1)).is_some());
         assert!(keys.get_station_bssid(&sta2).is_none());
         assert!(keys.try_encrypt(&downlink_data(b2, sta2)).is_none());
+    }
+
+    #[test]
+    fn test_handle_data_frame_ignores_protected_uplink_eapol() {
+        use netsim_packets::{
+            EAPOL_VERSION, EapolHeader, EthernetFrame, FrameDirection, MacAddr, ether_type,
+        };
+        use zerocopy::IntoBytes;
+        let bssid = MacAddr::new([2, 0, 0, 0, 0, 1]);
+        let sta = MacAddr::new([2, 0, 0, 0, 0, 0x55]);
+        let mgr = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        let keys = SharedKeyStore::new();
+        ap.config.enterprise_enabled = true;
+        ap.config.bssid = bssid;
+        ap.associations.insert(sta);
+        keys.register_bssid(bssid, false, true);
+        keys.associate_station(sta, bssid);
+        let mut eth = EthernetFrame::new(bssid, sta, ether_type::EAPOL).as_bytes().to_vec();
+        let eapol = EapolHeader::new(EAPOL_VERSION, EAPOL_TYPE_START, 0);
+        eth.extend_from_slice(eapol.as_bytes());
+        let frame = Ieee80211::from_ieee8023(&eth, bssid, FrameDirection::ToAp, 1).unwrap();
+        let mut raw = frame.as_bytes().to_vec();
+        raw[1] |= FC_PROTECTED_BIT;
+        let out =
+            mgr.handle_data_frame(&mut ap, &raw, Ieee80211::decode(&raw).unwrap(), &keys).unwrap();
+        assert!(out.is_empty());
+        assert!(ap.eap_sessions.is_empty());
     }
 }

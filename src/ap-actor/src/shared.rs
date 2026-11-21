@@ -28,7 +28,7 @@ use zerocopy::IntoBytes;
 use crate::ffi::{AesCcmDecrypt, AesCcmEncrypt};
 
 const CCMP_HDR_LEN: usize = 8;
-const FC_PROTECTED_BIT: u8 = 0x40;
+pub(crate) const FC_PROTECTED_BIT: u8 = 0x40;
 pub(crate) const CCMP_TK_LEN: usize = 16;
 const CCMP_MIC_LEN: usize = 8;
 
@@ -36,6 +36,10 @@ const CCMP_MIC_LEN: usize = 8;
 struct SessionKeys {
     tk: Vec<u8>,
     tx_pn: AtomicU64,
+}
+
+fn set_bssid_flag(set: &mut HashSet<MacAddress>, bssid: MacAddress, on: bool) {
+    let _ = if on { set.insert(bssid) } else { set.remove(&bssid) };
 }
 
 #[derive(Debug, Default)]
@@ -54,8 +58,21 @@ impl StationState {
 
 #[derive(Debug, Default)]
 struct KeyStoreState {
+    secure_bssids: HashSet<MacAddress>,
+    controlled_port_bssids: HashSet<MacAddress>,
     stations: HashMap<MacAddress, StationState>,
     gtks: HashMap<MacAddress, [u8; 16]>,
+}
+
+impl KeyStoreState {
+    fn requires_controlled_port(&self, bssid: &MacAddress) -> bool {
+        self.controlled_port_bssids.contains(bssid)
+    }
+
+    fn apply_bssid_mode(&mut self, bssid: MacAddress, is_secure: bool, enterprise: bool) {
+        set_bssid_flag(&mut self.secure_bssids, bssid, is_secure);
+        set_bssid_flag(&mut self.controlled_port_bssids, bssid, is_secure || enterprise);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -81,8 +98,9 @@ impl SharedKeyStore {
         Self::default()
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_bssid(&self, bssid: MacAddress) {
-        self.bssids.write().insert(bssid);
+        self.register_bssid(bssid, false, false);
     }
 
     pub fn has_bssid(&self, bssid: &MacAddress) -> bool {
@@ -106,6 +124,22 @@ impl SharedKeyStore {
 
     pub fn get_station_bssid(&self, sta_addr: &MacAddress) -> Option<MacAddress> {
         self.state.read().stations.get(sta_addr).and_then(|e| e.bssid)
+    }
+
+    pub(crate) fn register_bssid(&self, bssid: MacAddress, is_secure: bool, enterprise: bool) {
+        let mut bssids = self.bssids.write();
+        let mut state = self.state.write();
+        bssids.insert(bssid);
+        state.apply_bssid_mode(bssid, is_secure, enterprise);
+    }
+
+    #[cfg(test)]
+    fn is_secure_bssid(&self, bssid: &MacAddress) -> bool {
+        self.state.read().secure_bssids.contains(bssid)
+    }
+
+    pub fn requires_controlled_port(&self, bssid: &MacAddress) -> bool {
+        self.state.read().requires_controlled_port(bssid)
     }
 
     pub(crate) fn associate_station(&self, sta: MacAddress, bssid: MacAddress) {
@@ -147,16 +181,27 @@ impl SharedKeyStore {
     }
 
     pub(crate) fn remove_bssid(&self, bssid: &MacAddress) {
-        self.bssids.write().remove(bssid);
-        let state = &mut *self.state.write();
+        let mut bssids = self.bssids.write();
+        let mut state = self.state.write();
+        bssids.remove(bssid);
+        state.secure_bssids.remove(bssid);
+        state.controlled_port_bssids.remove(bssid);
         state.gtks.remove(bssid);
-        state.stations.retain(|_, s| s.bssid != Some(*bssid));
+        state.stations.retain(|_, station| station.bssid != Some(*bssid));
     }
 
-    pub(crate) fn reset(&self, default_bssid: MacAddress) {
-        *self.bssids.write() = HashSet::from([default_bssid]);
+    pub(crate) fn reset_with_mode(
+        &self,
+        default_bssid: MacAddress,
+        is_secure: bool,
+        enterprise: bool,
+    ) {
+        let mut bssids = self.bssids.write();
+        let mut state = self.state.write();
         self.gtk_tx_pn.store(1, Ordering::SeqCst);
-        *self.state.write() = KeyStoreState::default();
+        *bssids = HashSet::from([default_bssid]);
+        *state = KeyStoreState::default();
+        state.apply_bssid_mode(default_bssid, is_secure, enterprise);
     }
 
     pub fn try_encrypt(&self, ieee80211: &Ieee80211) -> Option<Vec<u8>> {
@@ -269,14 +314,14 @@ mod tests {
         let sta = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x55]);
 
         store.add_bssid(default_bssid);
-        store.add_bssid(other_bssid);
+        store.register_bssid(other_bssid, true, true);
         store.set_station_bssid(sta, other_bssid);
         store.add_session(sta, vec![0x42; 16]);
         store.set_gtk(default_bssid, [0x11; 16]);
         store.set_gtk(other_bssid, [0x24; 16]);
 
         store.gtk_tx_pn.store(42, Ordering::SeqCst);
-        store.reset(default_bssid);
+        store.reset_with_mode(default_bssid, true, false);
 
         assert!(store.has_bssid(&default_bssid));
         assert!(!store.has_bssid(&other_bssid));
@@ -285,6 +330,10 @@ mod tests {
         assert!(store.get_gtk(&other_bssid).is_none());
         assert!(store.state.read().stations.is_empty());
         assert_eq!(store.gtk_tx_pn.load(Ordering::SeqCst), 1);
+        assert!(!store.is_secure_bssid(&other_bssid));
+        assert!(!store.requires_controlled_port(&other_bssid));
+        assert!(store.is_secure_bssid(&default_bssid));
+        assert!(store.requires_controlled_port(&default_bssid));
     }
 
     use netsim_packets::{
@@ -504,6 +553,7 @@ mod tests {
 
     const TEST_BSSID_1: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
     const TEST_BSSID_2: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    const TEST_BSSID_3: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x03]);
     const TEST_STA_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x55]);
     const TEST_STA_MAC_2: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x66]);
 
@@ -625,8 +675,8 @@ mod tests {
     fn test_remove_bssid_clears_only_its_stations_and_gtk() {
         // Given
         let s = SharedKeyStore::new();
-        s.add_bssid(TEST_BSSID_1);
-        s.add_bssid(TEST_BSSID_2);
+        s.register_bssid(TEST_BSSID_1, false, true);
+        s.register_bssid(TEST_BSSID_2, true, true);
         s.associate_station(TEST_STA_MAC, TEST_BSSID_2);
         s.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
         s.set_gtk(TEST_BSSID_2, [0x22; 16]);
@@ -636,6 +686,9 @@ mod tests {
 
         // Then
         assert!(!s.has_station(&TEST_STA_MAC));
+        assert!(!s.is_secure_bssid(&TEST_BSSID_2));
+        assert!(!s.requires_controlled_port(&TEST_BSSID_2));
+        assert!(s.requires_controlled_port(&TEST_BSSID_1));
         assert!(s.has_station(&TEST_STA_MAC_2));
         assert!(s.get_gtk(&TEST_BSSID_2).is_none());
     }
@@ -717,5 +770,46 @@ mod tests {
         // Then
         assert!(decrypted.is_none());
         assert!(error_stats.is_empty());
+    }
+
+    fn bssid_store() -> SharedKeyStore {
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_1);
+        store.register_bssid(TEST_BSSID_2, true, false);
+        store.register_bssid(TEST_BSSID_3, false, true);
+        store
+    }
+
+    #[test]
+    fn test_bssid_security_and_controlled_port_flags() {
+        let store = bssid_store();
+        let check_bssid = |bssid, is_secure, requires_cp| {
+            assert_eq!(store.is_secure_bssid(&bssid), is_secure);
+            assert_eq!(store.requires_controlled_port(&bssid), requires_cp);
+        };
+        check_bssid(TEST_BSSID_1, false, false);
+        check_bssid(TEST_BSSID_2, true, true);
+        check_bssid(TEST_BSSID_3, false, true);
+        check_bssid(MacAddress::new([2, 0, 0, 0, 0, 0xFF]), false, false);
+    }
+
+    #[test]
+    fn test_register_bssid_downgrade_to_open_clears_flags() {
+        let store = bssid_store();
+        for bssid in [TEST_BSSID_2, TEST_BSSID_3] {
+            store.register_bssid(bssid, false, false);
+            assert!(!store.is_secure_bssid(&bssid));
+            assert!(!store.requires_controlled_port(&bssid));
+        }
+    }
+
+    #[test]
+    fn test_add_bssid_on_secure_or_enterprise_bssid_clears_flags() {
+        let store = bssid_store();
+        for bssid in [TEST_BSSID_2, TEST_BSSID_3] {
+            store.add_bssid(bssid);
+            assert!(!store.is_secure_bssid(&bssid));
+            assert!(!store.requires_controlled_port(&bssid));
+        }
     }
 }

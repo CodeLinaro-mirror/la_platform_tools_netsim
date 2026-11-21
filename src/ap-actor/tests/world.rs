@@ -37,6 +37,7 @@ pub const DEFAULT_AP_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const FC_MGMT_ASSOC_REQ: u16 = 0x0000;
 const FC_MGMT_PROBE_REQ: u16 = 0x0040;
 const FC_MGMT_DEAUTH: u16 = 0x00C0;
+pub(crate) const FC_DATA_TO_DS: u16 = 0x0108;
 const AUTH_ALG_OPEN_SYSTEM: u16 = 0;
 pub(crate) const DEAUTH_REASON_STA_LEAVING: u16 = 3;
 const BARRIER_TIMEOUT_SECS: u64 = 2;
@@ -125,12 +126,9 @@ impl ApWorld {
         }
     }
 
-    pub async fn given_a_registered_ap_with_config(&mut self, config: ApConfig) {
-        info!("Given a registered AP '{}'", config.ssid);
-        let bssid = config.bssid;
-        let id = self.given_extra_ap(config).await;
+    async fn register_ap_channels(&mut self, id: u32, bssid: MacAddr) {
         self.ap_bssid = bssid;
-        self.ap_id = Some(id.0);
+        self.ap_id = Some(id);
 
         if self.tx_to_ap.is_none() {
             let (tx_to_ap, rx_for_ap) = mpsc::unbounded_channel::<bytes::Bytes>();
@@ -144,6 +142,23 @@ impl ApWorld {
             self.tx_to_ap = Some(tx_to_ap);
             self.rx_from_ap = Some(rx_from_ap);
         }
+    }
+
+    pub async fn create_default_ap(&mut self, config: ApConfig) {
+        const DEFAULT_AP_ID: u32 = 0;
+        let bssid = config.bssid;
+        self.client
+            .create_ap(Some(DEFAULT_AP_ID), config)
+            .await
+            .expect("Failed to create default AP");
+        self.register_ap_channels(DEFAULT_AP_ID, bssid).await;
+    }
+
+    pub async fn given_a_registered_ap_with_config(&mut self, config: ApConfig) {
+        info!("Given a registered AP '{}'", config.ssid);
+        let bssid = config.bssid;
+        let id = self.given_extra_ap(config).await;
+        self.register_ap_channels(id.0, bssid).await;
     }
 
     pub async fn given_a_registered_ap(&mut self, ssid: &str) {
@@ -430,6 +445,26 @@ impl ApWorld {
         )
     }
 
+    pub(crate) fn build_eapol_frame_with_header(
+        &self,
+        header: MacHeader3Addr,
+        version: u8,
+        packet_type: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
+        use netsim_packets::{EapolHeader, LlcSnapHeader, control_field, sap};
+
+        let llc = LlcSnapHeader::new(
+            sap::SNAP,
+            sap::SNAP,
+            control_field::UI,
+            [0x00, 0x00, 0x00],
+            netsim_packets::ether_type::EAPOL,
+        );
+        let eapol = EapolHeader::new(version, packet_type, body.len() as u16);
+        [header.as_bytes(), llc.as_bytes(), eapol.as_bytes(), body].concat()
+    }
+
     pub(crate) fn build_eapol_frame_with_bssid(
         &self,
         bssid: MacAddr,
@@ -439,31 +474,15 @@ impl ApWorld {
         packet_type: u8,
         body: &[u8],
     ) -> Vec<u8> {
-        use netsim_packets::{EapolHeader, LlcSnapHeader, control_field, sap};
-
-        let mut frame = Vec::new();
         let header = self.header_to_bssid(frame_control, client_mac, bssid);
-        frame.extend_from_slice(header.as_bytes());
-
-        let llc = LlcSnapHeader::new(
-            sap::SNAP,
-            sap::SNAP,
-            control_field::UI,
-            [0x00, 0x00, 0x00],
-            netsim_packets::ether_type::EAPOL,
-        );
-        frame.extend_from_slice(llc.as_bytes());
-
-        let eapol = EapolHeader::new(version, packet_type, body.len() as u16);
-        frame.extend_from_slice(eapol.as_bytes());
-        frame.extend_from_slice(body);
-        frame
+        self.build_eapol_frame_with_header(header, version, packet_type, body)
     }
 
     pub async fn when_station_sends_eapol_start(&mut self, client_mac: MacAddr) {
         use netsim_packets::EAPOL_TYPE_START;
 
-        let start_frame = self.build_eapol_frame(client_mac, 0x0008, 1, EAPOL_TYPE_START, &[]);
+        let start_frame =
+            self.build_eapol_frame(client_mac, FC_DATA_TO_DS, 1, EAPOL_TYPE_START, &[]);
         let tx = self.tx_to_ap.as_mut().expect("AP not registered");
         tx.send(bytes::Bytes::from(start_frame)).expect("Failed to send EAPOL-Start");
     }
@@ -497,7 +516,7 @@ impl ApWorld {
         body.extend_from_slice(eap_header.as_bytes());
         body.extend_from_slice(eap_type_and_data);
 
-        let frame = self.build_eapol_frame(client_mac, 0x0008, 1, EAPOL_TYPE_PACKET, &body);
+        let frame = self.build_eapol_frame(client_mac, FC_DATA_TO_DS, 1, EAPOL_TYPE_PACKET, &body);
         let tx = self.tx_to_ap.as_mut().expect("AP not registered");
         tx.send(bytes::Bytes::from(frame)).expect("Failed to send EAP packet");
     }
@@ -509,7 +528,8 @@ impl ApWorld {
     ) {
         use netsim_packets::EAPOL_TYPE_PACKET;
 
-        let frame = self.build_eapol_frame(client_mac, 0x0008, 1, EAPOL_TYPE_PACKET, raw_body);
+        let frame =
+            self.build_eapol_frame(client_mac, FC_DATA_TO_DS, 1, EAPOL_TYPE_PACKET, raw_body);
         let tx = self.tx_to_ap.as_mut().expect("AP not registered");
         tx.send(bytes::Bytes::from(frame)).expect("Failed to send raw EAPOL packet");
     }
@@ -657,6 +677,10 @@ impl ApWorld {
             .expect("Failed to disconnect station");
     }
 
+    pub(crate) async fn when_ap_service_is_reset(&mut self) {
+        self.client.reset().await.expect("Failed to reset AP service");
+    }
+
     pub(crate) async fn given_extra_ap(&mut self, config: ApConfig) -> TestApId {
         let id = self.next_ap_id;
         self.next_ap_id += 1;
@@ -690,7 +714,8 @@ impl ApWorld {
     }
 
     pub async fn when_station_sends_truncated_eapol_key(&mut self, src_mac: MacAddr) {
-        let frame = self.build_eapol_frame(src_mac, 0x0108, EAPOL_VERSION, EAPOL_TYPE_KEY, &[]);
+        let frame =
+            self.build_eapol_frame(src_mac, FC_DATA_TO_DS, EAPOL_VERSION, EAPOL_TYPE_KEY, &[]);
         self.tx_to_ap
             .as_mut()
             .expect("AP not registered")

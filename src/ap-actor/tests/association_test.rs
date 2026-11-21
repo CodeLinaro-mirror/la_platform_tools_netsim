@@ -17,13 +17,14 @@ use ap_actor::{
     ffi::{DigestType, Hmac, Pbkdf2HmacSha1},
 };
 use netsim_packets::{
-    EAPOL_KEY_DESC_TYPE_RSN, EAPOL_TYPE_KEY, EAPOL_VERSION, EapolHeader, EapolKeyFrame,
-    EthernetFrame, FrameDirection, Ieee80211, LlcSnapHeader, MacAddr, ether_type,
+    EAPOL_KEY_DESC_TYPE_RSN, EAPOL_TYPE_KEY, EAPOL_TYPE_START, EAPOL_VERSION, EapolHeader,
+    EapolKeyFrame, EthernetFrame, FrameControl, FrameDirection, Ieee80211, LlcSnapHeader, MacAddr,
+    MacHeader3Addr, SequenceControl, ether_type,
 };
 use tracing::info;
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::world::{ApWorld, DEAUTH_REASON_STA_LEAVING, TestApId};
+use crate::world::{ApWorld, DEAUTH_REASON_STA_LEAVING, FC_DATA_TO_DS, TestApId};
 
 // Helper: Calculate MIC (from wpa_auth.rs logic reversed/reused)
 fn calc_mic(kck: &[u8], frame: &[u8]) -> Vec<u8> {
@@ -86,8 +87,10 @@ async fn test_station_association_flow() {
     world.then_station_receives_assoc_resp(station_mac).await;
 }
 
-const FC_DATA_TO_DS: u16 = 0x0108;
+const FC_DATA_FROM_DS: u16 = 0x0208;
 const OLD_BSSID: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 0x22]);
+const ENTERPRISE_BSSID: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 0x33]);
+const TEST_STA_93: &str = "02:00:00:00:00:93";
 const TEST_STA_94: &str = "02:00:00:00:00:94";
 const TEST_STA_95: &str = "02:00:00:00:00:95";
 const TEST_STA_96: &str = "02:00:00:00:00:96";
@@ -160,6 +163,10 @@ impl ApWorld {
         decode_eapol_key(&msg)
     }
 
+    async fn given_default_wpa_ap(&mut self, ssid: &str, pass: &str) {
+        self.create_default_ap(Self::ap_cfg(ssid, self.ap_bssid, Some(pass))).await;
+    }
+
     fn ap_cfg(ssid: &str, bssid: MacAddr, passphrase: Option<&str>) -> ApConfig {
         ApConfig {
             ssid: ssid.into(),
@@ -177,6 +184,12 @@ impl ApWorld {
 
     async fn given_extra_open_ap(&mut self, ssid: &str, bssid: MacAddr) -> TestApId {
         self.given_extra_ap(Self::ap_cfg(ssid, bssid, None)).await
+    }
+
+    async fn given_extra_enterprise_ap(&mut self, ssid: &str, bssid: MacAddr) -> TestApId {
+        let mut cfg = Self::ap_cfg(ssid, bssid, None);
+        cfg.enterprise_enabled = true;
+        self.given_extra_ap(cfg).await
     }
 
     async fn given_station_associated_to_bssid(&mut self, sta: &str, bssid: MacAddr) {
@@ -296,6 +309,36 @@ impl ApWorld {
         self.await_probe_barrier(sta, false).await;
     }
 
+    async fn when_station_sends_eapol_start_to_bssid(&mut self, sta_mac: &str, bssid: MacAddr) {
+        let frame = self.build_eapol_frame_with_bssid(
+            bssid,
+            parse_mac(sta_mac),
+            FC_DATA_TO_DS,
+            EAPOL_VERSION,
+            EAPOL_TYPE_START,
+            &[],
+        );
+        self.send_to_ap(frame);
+    }
+
+    async fn when_station_sends_from_ds_eapol_start(&mut self, sta_mac: &str) {
+        let bssid = self.ap_bssid;
+        let header = MacHeader3Addr::new(
+            FrameControl::new(FC_DATA_FROM_DS),
+            0,
+            bssid,
+            bssid,
+            parse_mac(sta_mac),
+            SequenceControl::new(0),
+        );
+        self.send_to_ap(self.build_eapol_frame_with_header(
+            header,
+            EAPOL_VERSION,
+            EAPOL_TYPE_START,
+            &[],
+        ));
+    }
+
     fn then_station_has_ptk_session(&self, station_mac: &str, expected: bool) {
         self.then_station_has_ptk_session_on_bssid(station_mac, self.ap_bssid, expected);
     }
@@ -324,6 +367,14 @@ impl ApWorld {
         let sta = parse_mac(station_mac);
         assert!(!self.shared_keys.has_station(&sta));
         self.then_station_has_ptk_session(station_mac, false);
+    }
+
+    async fn then_station_receives_no_eapol_frame(&mut self, sta: &str) {
+        self.await_probe_barrier(parse_mac(sta), false).await;
+    }
+
+    fn then_default_ap_requires_controlled_port(&self) {
+        assert!(self.shared_keys.requires_controlled_port(&self.ap_bssid));
     }
 }
 
@@ -543,4 +594,67 @@ async fn test_roam_auth_seq1_clears_prior_ap_and_session() {
     world.then_station_state_is(TEST_STA_95, new_bssid);
     world.then_station_has_ptk_session_on_bssid(TEST_STA_95, OLD_BSSID, false);
     world.then_station_has_ptk_session(TEST_STA_95, true);
+}
+
+// Scenario: Unassociated EAPOL-Start on another Enterprise AP is ignored.
+#[tokio::test]
+async fn test_unassociated_enterprise_eapol_start_ignored() {
+    // Given a WPA2 station with M1 drained and an Enterprise AP it is not associated to
+    let mut world = ApWorld::new().await;
+    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
+    world.given_station_has_pending_wpa_handshake(TEST_STA_94).await;
+    world.given_extra_enterprise_ap("EntAP", ENTERPRISE_BSSID).await;
+    // When the unassociated station sends EAPOL-Start to the Enterprise AP's BSSID
+    world.when_station_sends_eapol_start_to_bssid(TEST_STA_94, ENTERPRISE_BSSID).await;
+    // Then no EAP frame is emitted
+    world.then_station_receives_no_eapol_frame(TEST_STA_94).await;
+}
+
+// Scenario: Broadcast-addr1 EAPOL-Start is ignored by an Enterprise AP.
+#[tokio::test]
+async fn test_broadcast_eapol_start_ignored_by_enterprise_ap() {
+    // Given a station associated to an Enterprise AP
+    let mut world = ApWorld::new().await;
+    world.given_an_enterprise_ap("EntAP").await;
+    world.given_station_is_associated(TEST_STA_93).await;
+    // When the station sends a broadcast-addr1 EAPOL-Start frame
+    world.when_station_sends_eapol_start_to_bssid(TEST_STA_93, [0xff; 6].into()).await;
+    // Then no EAP frame is emitted
+    world.then_station_receives_no_eapol_frame(TEST_STA_93).await;
+}
+
+// Scenario: FromDS=1 EAPOL-Start is ignored by an Enterprise AP.
+#[tokio::test]
+async fn test_from_ds_eapol_start_ignored_by_enterprise_ap() {
+    // Given a station associated to an Enterprise AP
+    let mut world = ApWorld::new().await;
+    world.given_an_enterprise_ap("EntAP").await;
+    world.given_station_is_associated(TEST_STA_93).await;
+    // When the station sends an EAPOL-Start frame with FromDS=1
+    world.when_station_sends_from_ds_eapol_start(TEST_STA_93).await;
+    // Then no EAP frame is emitted
+    world.then_station_receives_no_eapol_frame(TEST_STA_93).await;
+}
+
+// Scenario: Creating a WPA2 AP registers its controlled-port flag in SharedKeyStore.
+#[tokio::test]
+async fn test_wpa_ap_creation_registers_controlled_port_flag() {
+    // Given an initialized AP world
+    let mut world = ApWorld::new().await;
+    // When the default WPA2 AP is created
+    world.given_default_wpa_ap("WpaAP", "CorrectPassword").await;
+    // Then the default AP requires a controlled port
+    world.then_default_ap_requires_controlled_port();
+}
+
+// Scenario: Resetting the AP service preserves the default WPA2 AP controlled-port flag.
+#[tokio::test]
+async fn test_reset_preserves_default_ap_controlled_port_flag() {
+    // Given the default WPA2 AP
+    let mut world = ApWorld::new().await;
+    world.given_default_wpa_ap("WpaAP", "CorrectPassword").await;
+    // When the AP service is reset
+    world.when_ap_service_is_reset().await;
+    // Then the default AP still requires a controlled port
+    world.then_default_ap_requires_controlled_port();
 }

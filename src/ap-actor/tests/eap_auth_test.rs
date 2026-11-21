@@ -31,7 +31,9 @@ async fn test_eap_mock_authentication_success() {
     let mut world = ApWorld::new().await;
     world.given_an_enterprise_ap("EntAP").await;
 
-    let client_mac: MacAddr = "02:00:00:00:11:11".try_into().unwrap();
+    let sta = "02:00:00:00:11:11";
+    let client_mac: MacAddr = sta.try_into().unwrap();
+    world.given_station_is_associated(sta).await;
 
     // When: Station sends EAPOL-Start
     world.when_station_sends_eapol_start(client_mac).await;
@@ -58,6 +60,7 @@ async fn test_eap_ignored_when_enterprise_disabled() {
     world.given_a_registered_ap_with_config(config).await;
 
     let client_mac: MacAddr = "02:00:00:00:11:22".try_into().unwrap();
+    world.given_station_is_associated("02:00:00:00:11:22").await;
 
     // When
     world.when_station_sends_eapol_start(client_mac).await;
@@ -77,6 +80,7 @@ async fn test_eap_response_without_active_session_is_dropped() {
     world.given_an_enterprise_ap("EntAPNoSession").await;
 
     let client_mac: MacAddr = "02:00:00:00:11:33".try_into().unwrap();
+    world.given_station_is_associated("02:00:00:00:11:33").await;
 
     // When: Send EAP-Response/Identity without EAPOL-Start
     world.when_station_sends_eap_response_identity(client_mac, 1, b"User").await;
@@ -97,6 +101,7 @@ async fn test_eap_unexpected_response_type_does_not_succeed() {
     world.given_an_enterprise_ap("EntAPBadType").await;
 
     let client_mac: MacAddr = "02:00:00:00:11:44".try_into().unwrap();
+    world.given_station_is_associated("02:00:00:00:11:44").await;
     world.when_station_sends_eapol_start(client_mac).await;
     let req_id = world.then_station_receives_eap_request_identity().await;
 
@@ -121,6 +126,7 @@ async fn test_eap_truncated_packet_is_dropped() {
     world.given_an_enterprise_ap("EntAPTruncated").await;
 
     let client_mac: MacAddr = "02:00:00:00:11:55".try_into().unwrap();
+    world.given_station_is_associated("02:00:00:00:11:55").await;
     world.when_station_sends_eapol_start(client_mac).await;
     let req_id = world.then_station_receives_eap_request_identity().await;
 
