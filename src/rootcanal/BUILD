@@ -25,6 +25,7 @@ netsim_rust_library(
     crate_name = "rootcanal",
     edition = "2024",
     test_deps = [
+        "//src/common",
         "@pdl-runtime",
         "@tokio",
         "@tracing-subscriber",
