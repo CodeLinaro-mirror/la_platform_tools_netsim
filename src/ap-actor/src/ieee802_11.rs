@@ -747,15 +747,29 @@ impl Ieee80211Manager {
                 match auth.handle_eap(eap_packet) {
                     Ok(outputs) => {
                         let mut frames = Vec::new();
+                        let mut last_seq_ctrl = None;
                         for out in outputs {
                             match out {
                                 EapOutput::Frame(data) => {
-                                    frames.push(bytes::Bytes::from(self.wrap_eapol(ap, src, &data)))
+                                    let raw = self.wrap_eapol(ap, src, &data);
+                                    last_seq_ctrl = MacHeader3Addr::read_from_prefix(&raw)
+                                        .ok()
+                                        .map(|(header, _)| header.sequence_control.get());
+                                    frames.push(bytes::Bytes::from(raw));
                                 }
                                 EapOutput::Success => {
                                     info!("EAP: Success for {}", src);
                                     // TODO: Key Derivation / PMK setting?
                                     // For now, we are Authenticated.
+                                    if ap.config.wpa_passphrase.is_none()
+                                        && let Some(seq_ctrl) = last_seq_ctrl
+                                    {
+                                        shared_keys.authorize_eap_station(
+                                            src,
+                                            ap.config.bssid,
+                                            seq_ctrl,
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1039,8 +1053,8 @@ mod tests {
         let mut ap = ApState::default();
         ap.config.bssid = b2;
         let keys = SharedKeyStore::new();
-        keys.add_bssid(b1);
-        keys.add_bssid(b2);
+        keys.register_bssid(b1, true, false);
+        keys.register_bssid(b2, true, false);
         keys.associate_station(sta1, b1);
         keys.authorize_station(sta1, b1, vec![0x42; CCMP_TK_LEN]);
         keys.associate_station(sta2, b2);
@@ -1054,6 +1068,7 @@ mod tests {
 
         // Then sta1's session on b1 stays intact while sta2's matching b2 session is cleared
         assert_eq!(keys.get_station_bssid(&sta1), Some(b1));
+        assert!(!keys.is_uplink_port_blocked(&sta1, &b1));
         assert!(keys.try_encrypt(&downlink_data(b1, sta1)).is_some());
         assert!(keys.get_station_bssid(&sta2).is_none());
         assert!(keys.try_encrypt(&downlink_data(b2, sta2)).is_none());
@@ -1085,5 +1100,6 @@ mod tests {
             mgr.handle_data_frame(&mut ap, &raw, Ieee80211::decode(&raw).unwrap(), &keys).unwrap();
         assert!(out.is_empty());
         assert!(ap.eap_sessions.is_empty());
+        assert!(keys.is_uplink_port_blocked(&sta, &bssid));
     }
 }

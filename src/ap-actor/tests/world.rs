@@ -15,7 +15,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use actor_framework::ResourceActor;
-use ap_actor::{ApActor, ApClient, ApConfig, SharedKeyStore};
+use ap_actor::{ApActor, ApClient, ApConfig, DownlinkPortAction, SharedKeyStore};
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
 use netsim_model::WifiMode;
 use netsim_packets::{
@@ -47,6 +47,15 @@ const ASSOC_REQ_LISTEN_INTERVAL: u16 = 0x000A;
 pub fn generate_random_mac() -> [u8; 6] {
     let mut rng = rand::rng();
     [0x02, 0x00, 0x00, 0x00, rng.random(), rng.random()]
+}
+
+pub(crate) fn create_downlink_data_frame(sta_addr: MacAddr, bssid: MacAddr) -> Ieee80211 {
+    use netsim_packets::{EthernetFrame, FrameDirection, ether_type};
+    const MIN_ETHERNET_LEN: usize = 60;
+    const DEFAULT_SEQ_NUM: u16 = 1;
+    let mut eth = EthernetFrame::new(sta_addr, sta_addr, ether_type::IPV4).as_bytes().to_vec();
+    eth.resize(MIN_ETHERNET_LEN, 0);
+    Ieee80211::from_ieee8023(&eth, bssid, FrameDirection::FromAp, DEFAULT_SEQ_NUM).unwrap()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -534,19 +543,26 @@ impl ApWorld {
         tx.send(bytes::Bytes::from(frame)).expect("Failed to send raw EAPOL packet");
     }
 
+    async fn recv_eap_packet_frame(&mut self) -> Vec<u8> {
+        use netsim_packets::{EAPOL_TYPE_PACKET, EapolHeader};
+
+        self.recv_frame(|frame, msg| {
+            frame.stype() != management_subtype::BEACON
+                && msg.len() > 32
+                && msg[30] == 0x88
+                && msg[31] == 0x8E
+                && Ref::<&[u8], EapolHeader>::from_prefix(&msg[32..])
+                    .is_ok_and(|(header, _)| header.packet_type == EAPOL_TYPE_PACKET)
+        })
+        .await
+    }
+
     pub async fn then_station_receives_eap_request_identity(&mut self) -> u8 {
         use netsim_packets::{
             EAP_CODE_REQUEST, EAP_TYPE_IDENTITY, EAPOL_TYPE_PACKET, EapHeader, EapolHeader,
         };
 
-        let msg = self
-            .recv_frame(|frame, msg| {
-                if frame.stype() == management_subtype::BEACON {
-                    return false;
-                }
-                msg.len() > 32 && msg[30] == 0x88 && msg[31] == 0x8E
-            })
-            .await;
+        let msg = self.recv_eap_packet_frame().await;
 
         let payload = &msg[32..];
         let eapol_header = Ref::<&[u8], EapolHeader>::from_prefix(payload).unwrap().0;
@@ -559,23 +575,18 @@ impl ApWorld {
         eap_header.id
     }
 
-    pub async fn then_station_receives_eap_success(&mut self, expected_id: u8) {
+    pub async fn then_station_receives_eap_success(&mut self, expected_id: u8) -> u16 {
         use netsim_packets::{EAP_CODE_SUCCESS, EapHeader};
 
-        let msg = self
-            .recv_frame(|frame, msg| {
-                if frame.stype() == management_subtype::BEACON {
-                    return false;
-                }
-                msg.len() > 32 && msg[30] == 0x88 && msg[31] == 0x8E
-            })
-            .await;
+        let msg = self.recv_eap_packet_frame().await;
 
         let payload = &msg[32..];
         let eap_packet = &payload[4..];
         let eap_header = Ref::<&[u8], EapHeader>::from_prefix(eap_packet).unwrap().0;
         assert_eq!(eap_header.code, EAP_CODE_SUCCESS);
         assert_eq!(eap_header.id, expected_id);
+        let header = Ref::<&[u8], MacHeader3Addr>::from_prefix(&msg).unwrap().0;
+        header.sequence_control.get()
     }
 
     pub async fn then_no_eap_or_auth_frame_is_received(&mut self) {
@@ -693,6 +704,61 @@ impl ApWorld {
             expected.iter().map(|m| m.parse().expect("valid MAC")).collect();
         let ap = self.client.get_ap(ap_id.0).await.expect("get_ap").expect("AP exists");
         assert_eq!(ap.associations, expected_set);
+    }
+
+    pub(crate) fn then_station_buffered_frame_count_is(&self, sta_mac: &str, expected: usize) {
+        let sta = sta_mac.parse().expect("valid MAC");
+        assert_eq!(self.shared_keys.buffered_frame_count(&sta), expected);
+    }
+
+    pub(crate) fn then_station_state_is(&self, sta: &str, expected_bssid: MacAddr) {
+        let mac: MacAddr = sta.parse().expect("valid MAC");
+        assert!(self.shared_keys.has_station(&mac));
+        assert_eq!(self.shared_keys.get_station_bssid(&mac), Some(expected_bssid));
+    }
+
+    pub(crate) fn then_station_port_state_is(&self, sta: &str, bssid: MacAddr, blocked: bool) {
+        self.then_station_state_is(sta, bssid);
+        let mac: MacAddr = sta.parse().expect("valid MAC");
+        assert_eq!(self.shared_keys.is_uplink_port_blocked(&mac, &bssid), blocked);
+    }
+
+    pub(crate) async fn given_station_completed_eap_auth(&mut self, sta_addr: &str) -> u16 {
+        let client_mac: MacAddr = sta_addr.try_into().expect("valid MAC");
+        self.given_station_is_associated(sta_addr).await;
+        self.when_station_sends_eapol_start(client_mac).await;
+        let req_id = self.then_station_receives_eap_request_identity().await;
+        self.when_station_sends_eap_response_identity(client_mac, req_id, b"User").await;
+        self.then_station_receives_eap_success(req_id.wrapping_add(1)).await
+    }
+
+    pub(crate) fn when_downlink_frame_is_gated(&self, sta_addr: &str) -> DownlinkPortAction {
+        let mac: MacAddr = sta_addr.parse().expect("valid MAC");
+        let frame = create_downlink_data_frame(mac, self.ap_bssid);
+        self.shared_keys.gate_downlink_frame(mac, &self.ap_bssid, &frame)
+    }
+
+    pub(crate) fn when_station_flushes_eap_success_buffer(
+        &self,
+        sta_addr: &str,
+        seq_ctrl: u16,
+    ) -> usize {
+        let mac: MacAddr = sta_addr.parse().expect("valid MAC");
+        let epoch =
+            self.shared_keys.take_eap_success_epoch(&mac, &self.ap_bssid, seq_ctrl).unwrap();
+        self.shared_keys.take_authorized_buffered_frames(&mac, &self.ap_bssid, epoch).len()
+    }
+
+    pub(crate) fn then_eap_flush_drained_frames(&self, drained: usize, expected: usize) {
+        assert_eq!(drained, expected);
+    }
+
+    pub(crate) fn then_downlink_action_is_buffered(&self, action: &DownlinkPortAction) {
+        assert!(matches!(action, DownlinkPortAction::Buffered));
+    }
+
+    pub(crate) fn then_downlink_action_delivers_empty(&self, action: &DownlinkPortAction) {
+        assert!(matches!(action, DownlinkPortAction::Deliver(queue) if queue.is_empty()));
     }
 
     pub async fn when_malformed_raw_bytes_sent(&mut self, raw: &[u8]) {
