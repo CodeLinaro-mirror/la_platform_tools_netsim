@@ -306,3 +306,64 @@ fn test_update_network_time_suppressed_while_host_radio_disabled() {
 
     then_no_response(&mut world, "A");
 }
+
+// Scenario: Setting Network Timezone Emits NITZ URC and Updates CCLK
+//   Given an active modem "A" with clock at 2026-06-15T12:30:45-07:00
+//   When network timezone is set to "-05:00"
+//   Then "A" emits "%CTZV: 26/06/15:19:30:45-20:0"
+//   And "AT+CCLK?" reports "+CCLK: \"26/06/15,19:30:45-20\""
+#[test]
+fn test_set_network_timezone_emits_nitz_and_updates_cclk() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    let zoned: Zoned = "2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap();
+    world.clock.set_zoned(zoned);
+
+    when_network_timezone_set(&mut world, "A", "-05:00");
+
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-20:0");
+    when_at_command_sent(&mut world, "A", "AT+CCLK?");
+    then_response_is(&mut world, "A", "+CCLK: \"26/06/15,19:30:45-20\"");
+    then_response_is(&mut world, "A", "OK");
+}
+
+// Scenario: Radio Off Defers Network Timezone NITZ Until Re-Attach
+//   Given a modem "A" with auto CTZV enabled and radio turned off
+//   When network timezone is set to "Asia/Tokyo" and radio is turned back on
+//   Then "A" suppresses immediate URC and emits Tokyo NITZ on attach
+#[test]
+fn test_set_network_timezone_defers_nitz_until_radio_on() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    let zoned: Zoned = "2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap();
+    world.clock.set_zoned(zoned);
+    world.send_and_expect_ok("A", "AT%CTZV=1");
+    world.send_and_expect_ok("A", "AT+CFUN=0");
+
+    when_network_timezone_set(&mut world, "A", "Asia/Tokyo");
+    then_no_response(&mut world, "A");
+
+    world.send_and_expect_ok("A", "AT+CFUN=1");
+    when_time_advances_ms(&mut world, 15);
+    then_wait_for_response_containing(&mut world, "A", "%CTZV: 26/06/15:19:30:45+36:0");
+}
+
+// Scenario: Invalid Network Timezone Action Preserves Prior Zone
+//   Given an active modem "A" set to "UTC"
+//   When network timezone is set to an invalid string "Invalid/Timezone"
+//   Then "A" emits no URC and subsequent network time update retains "UTC"
+#[test]
+fn test_set_network_timezone_ignores_invalid_and_preserves_prior() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    let zoned: Zoned = "2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap();
+    world.clock.set_zoned(zoned);
+    when_network_timezone_set(&mut world, "A", "UTC");
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45+00:0");
+
+    when_network_timezone_set(&mut world, "A", "Invalid/Timezone");
+
+    then_no_response(&mut world, "A");
+    when_network_time_updated(&mut world, "A");
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45+00:0");
+}

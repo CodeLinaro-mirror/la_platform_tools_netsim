@@ -229,6 +229,7 @@ pub enum ModemAction {
     InjectCellBroadcast { id: ChipId, serial_number: u16, message_id: u16, dcs: u8, text: String },
     UpdatePhysicalChannelConfigs { id: ChipId },
     UpdateNetworkTime { id: ChipId },
+    SetNetworkTimezone { id: ChipId, timezone: String },
     SetSimStatus { id: ChipId, present: bool },
     SetNetworkTechnology { id: ChipId, tech: RadioTechnology },
     SetOperator { id: ChipId, operator: String },

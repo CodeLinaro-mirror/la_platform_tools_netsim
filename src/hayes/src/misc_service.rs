@@ -308,6 +308,7 @@ type MiscResult = Result<Option<MiscResponse>, ExecutionResult>;
 pub struct MiscService {
     quirks: Quirks,
     clock: Arc<dyn Clock>,
+    timezone: Option<TimeZone>,
     ctzv_mode: bool,
     cclk: Option<CclkTime>,
     cmee_mode: CmeeMode,
@@ -332,6 +333,7 @@ impl MiscService {
         Self {
             quirks,
             clock,
+            timezone: None,
             ctzv_mode: quirks.auto_ctzv,
             cclk: None,
             cmee_mode: CmeeMode::default(),
@@ -363,9 +365,23 @@ impl MiscService {
         self.ctzv_mode
     }
 
+    pub(crate) fn set_timezone(&mut self, timezone: &str) -> Result<(), String> {
+        let tz = parse_timezone(timezone)?;
+        self.timezone = Some(tz);
+        Ok(())
+    }
+
+    fn now_zoned(&self) -> Zoned {
+        let now = self.clock.now_zoned();
+        match &self.timezone {
+            Some(tz) => now.with_time_zone(tz.clone()),
+            None => now,
+        }
+    }
+
     pub fn current_time_update(&self) -> MiscResponse {
         MiscResponse::TimeUpdate {
-            nitz: NitzTime::from(self.clock.now_zoned()),
+            nitz: NitzTime::from(self.now_zoned()),
             include_tz_name: self.quirks.ctzv_tz_name,
             goldfish_compat: self.quirks.goldfish_ril_37_or_earlier,
         }
@@ -390,7 +406,7 @@ impl MiscService {
     fn handle_query_time(&self) -> MiscResult {
         let cclk = match self.cclk {
             Some(time) => time,
-            None => CclkTime::from(self.clock.now_zoned()),
+            None => CclkTime::from(self.now_zoned()),
         };
         Ok(Some(MiscResponse::Clock(cclk)))
     }
@@ -556,10 +572,143 @@ impl MiscService {
     }
 }
 
+/// Parses an IANA timezone name (e.g. `"America/New_York"`, `"UTC"`) or an
+/// ISO 8601 fixed UTC offset (e.g. `"-05:00"`, `"+05:30"`) via Jiff.
+///
+/// # Errors
+/// Returns `Err` if `timezone` is not a recognized IANA timezone (including
+/// `Etc/Unknown`) or a valid ISO 8601 fixed UTC offset within `+/-24:00` in
+/// 15-minute steps.
+pub fn parse_timezone(timezone: &str) -> Result<TimeZone, String> {
+    static PARSER: jiff::fmt::temporal::DateTimeParser = jiff::fmt::temporal::DateTimeParser::new();
+    // 3GPP TS 22.042 / TS 27.007 §8.15 encode NITZ and +CCLK offsets in
+    // 15-minute quarter-hours (-96..=96, max +/-24:00).
+    const SECONDS_PER_QUARTER_HOUR: i32 = 15 * 60;
+    const MAX_NITZ_OFFSET_SECONDS: i32 = 96 * SECONDS_PER_QUARTER_HOUR;
+
+    let trimmed = timezone.trim();
+    // Route only +/- ISO offsets through DateTimeParser so TimeZone::get rejects
+    // POSIX TZ strings (where e.g. "GMT-5" has an inverted +05:00 sign).
+    let tz = if trimmed.starts_with(['+', '-']) {
+        PARSER.parse_time_zone(trimmed)
+    } else {
+        TimeZone::get(trimmed)
+    }
+    .map_err(|e| format!("invalid timezone '{timezone}': {e}"))?;
+    if tz.is_unknown() {
+        return Err(format!("invalid timezone '{timezone}': unknown timezone"));
+    }
+    if tz.to_fixed_offset().is_ok_and(|offset| {
+        let secs = offset.seconds();
+        secs.abs() > MAX_NITZ_OFFSET_SECONDS || secs % SECONDS_PER_QUARTER_HOUR != 0
+    }) {
+        return Err(format!(
+            "invalid timezone '{timezone}': offset must be within +/-24:00 in 15-minute steps"
+        ));
+    }
+    Ok(tz)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::time::MockClock;
+
+    #[test]
+    fn test_parse_timezone_accepts_iana_names() {
+        for (input, expected) in [
+            ("America/New_York", "America/New_York"),
+            ("  America/New_York  ", "America/New_York"),
+            ("america/new_york", "America/New_York"),
+            ("Asia/Tokyo", "Asia/Tokyo"),
+            ("UTC", "UTC"),
+            ("America/Port-au-Prince", "America/Port-au-Prince"),
+            ("Etc/GMT+5", "Etc/GMT+5"),
+        ] {
+            assert_eq!(
+                parse_timezone(input).unwrap().iana_name(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_timezone_accepts_iso_fixed_offsets() {
+        let now = jiff::Timestamp::UNIX_EPOCH;
+        for (input, expected_seconds) in [
+            ("-05:00", -18_000),
+            ("  -05:00  ", -18_000),
+            ("+05:30", 19_800),
+            ("-0500", -18_000),
+            ("+05:45", 20_700),
+            ("-05", -18_000),
+            ("+24:00", 86_400),
+            ("-24:00", -86_400),
+            ("+00:00", 0),
+            ("-00:00", 0),
+        ] {
+            let tz = parse_timezone(input).unwrap();
+            assert_eq!(tz.to_offset(now).seconds(), expected_seconds, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn test_parse_timezone_rejects_invalid_and_preserves_state() {
+        let clock = Arc::new(MockClock::default());
+        clock.set_zoned("2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap());
+        let mut service =
+            MiscService::new(Quirks { ctzv_tz_name: true, ..Default::default() }, clock);
+        service.set_timezone("UTC").unwrap();
+
+        for invalid in [
+            "",
+            "   ",
+            "Invalid/Timezone",
+            "Etc/Unknown",
+            "GMT-5",
+            "UTC+2",
+            "EST5EDT,M3.2.0,M11.1.0",
+            "Asia!Tokyo",
+            "+24:15",
+            "-24:15",
+            "+25:00",
+            "+5:30",
+            "+05:60",
+            "+05:07",
+            "-00:10",
+            "+05:00:30",
+            "--05",
+            "America/Los Angeles",
+            "+👍",
+        ] {
+            assert!(service.set_timezone(invalid).is_err(), "expected error for {invalid:?}");
+        }
+        assert_eq!(
+            service.current_time_update().to_string(),
+            "%CTZV: 26/06/15:19:30:45+00:0:UTC\r\n"
+        );
+    }
+
+    #[test]
+    fn test_set_timezone_resets_to_clock_timezone() {
+        let clock = Arc::new(MockClock::default());
+        clock.set_zoned("2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap());
+        let mut service =
+            MiscService::new(Quirks { ctzv_tz_name: true, ..Default::default() }, clock);
+
+        service.set_timezone("America/New_York").unwrap();
+        assert_eq!(
+            service.current_time_update().to_string(),
+            "%CTZV: 26/06/15:19:30:45-16:1:America!New_York\r\n"
+        );
+
+        service.reset();
+        assert_eq!(
+            service.current_time_update().to_string(),
+            "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles\r\n"
+        );
+    }
 
     #[test]
     fn test_nitz_time_formatting() {
