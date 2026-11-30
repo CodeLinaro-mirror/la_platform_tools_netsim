@@ -120,6 +120,10 @@ pub enum MiscCommand {
     Test,
 }
 
+/// Characters that Android `NitzData` splits NITZ tokens on (`[/:,+-]`),
+/// excluding `'/'` because `%CTZV` translates `'/'` to `'!'`.
+const NITZ_DISALLOWED_TZ_CHARS: [char; 4] = ['+', '-', ':', ','];
+
 /// Network Identity and Time Zone (NITZ) unsolicited result (%CTZV, 3GPP TS
 /// 22.042 / TS 24.008).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,11 +141,7 @@ impl Display for NitzTime {
             "{}{sign}{:02}:{is_dst}",
             utc.strftime("%y/%m/%d:%H:%M:%S"),
             offset.unsigned_abs(),
-        )?;
-        if let Some(tz_name) = self.0.time_zone().iana_name() {
-            write!(f, ":{}", tz_name.replace('/', "!"))?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -220,7 +220,11 @@ impl<'a> Parsable<'a> for CclkTime {
 pub enum MiscResponse {
     Clock(CclkTime),
     CtzvMode(bool),
-    TimeUpdate(NitzTime),
+    TimeUpdate {
+        nitz: NitzTime,
+        include_tz_name: bool,
+        goldfish_compat: bool,
+    },
     ModelId(String),
     Revision(String),
     SerialNumber(String),
@@ -246,7 +250,19 @@ impl Display for MiscResponse {
         match self {
             MiscResponse::Clock(clock) => write!(f, "+CCLK: \"{clock}\"\r\n"),
             MiscResponse::CtzvMode(mode) => write!(f, "%CTZV: {}\r\n", i32::from(*mode)),
-            MiscResponse::TimeUpdate(nitz) => write!(f, "%CTZV: {nitz}\r\n"),
+            MiscResponse::TimeUpdate { nitz, include_tz_name, goldfish_compat } => {
+                write!(f, "%CTZV: {nitz}")?;
+                let tz_name = include_tz_name
+                    .then(|| nitz.0.time_zone().iana_name())
+                    .flatten()
+                    .filter(|tz_name| !tz_name.contains(NITZ_DISALLOWED_TZ_CHARS));
+                match tz_name {
+                    Some(tz_name) => write!(f, ":{}", tz_name.replace('/', "!"))?,
+                    None if *goldfish_compat => write!(f, ":")?,
+                    None => {}
+                }
+                write!(f, "\r\n")
+            }
             MiscResponse::ModelId(model_id) => write!(f, "{model_id}\r\n"),
             MiscResponse::Revision(revision) => write!(f, "{revision}\r\n"),
             MiscResponse::SerialNumber(serial_number) => write!(f, "{serial_number}\r\n"),
@@ -348,7 +364,11 @@ impl MiscService {
     }
 
     pub fn current_time_update(&self) -> MiscResponse {
-        MiscResponse::TimeUpdate(NitzTime::from(self.clock.now_zoned()))
+        MiscResponse::TimeUpdate {
+            nitz: NitzTime::from(self.clock.now_zoned()),
+            include_tz_name: self.quirks.ctzv_tz_name,
+            goldfish_compat: self.quirks.goldfish_ril_37_or_earlier,
+        }
     }
 
     fn handle_set_ctzv(&mut self, mode: bool) -> MiscResult {
@@ -545,11 +565,7 @@ mod tests {
     fn test_nitz_time_formatting() {
         let zoned: Zoned = "2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap();
         let nitz = NitzTime::from(zoned);
-        assert_eq!(nitz.to_string(), "26/06/15:19:30:45-28:1:America!Los_Angeles");
-        assert_eq!(
-            MiscResponse::TimeUpdate(nitz).to_string(),
-            "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles\r\n"
-        );
+        assert_eq!(nitz.to_string(), "26/06/15:19:30:45-28:1");
 
         let offset = jiff::tz::Offset::from_hours(-7).unwrap();
         let zoned_no_iana = DateTime::new(2026, 6, 15, 12, 30, 45, 0)
@@ -559,8 +575,70 @@ mod tests {
         let nitz_no_iana = NitzTime::from(zoned_no_iana);
         assert_eq!(nitz_no_iana.to_string(), "26/06/15:19:30:45-28:0");
         assert_eq!(
-            MiscResponse::TimeUpdate(nitz_no_iana).to_string(),
+            MiscResponse::TimeUpdate {
+                nitz: nitz_no_iana,
+                include_tz_name: true,
+                goldfish_compat: false,
+            }
+            .to_string(),
             "%CTZV: 26/06/15:19:30:45-28:0\r\n"
+        );
+    }
+
+    #[test]
+    fn test_current_time_update_omits_tz_name_by_default() {
+        let clock = Arc::new(MockClock::default());
+        clock.set_zoned("2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap());
+        let service = MiscService::new(Quirks::default(), clock);
+
+        assert_eq!(service.current_time_update().to_string(), "%CTZV: 26/06/15:19:30:45-28:1\r\n");
+    }
+
+    #[test]
+    fn test_current_time_update_includes_tz_name_for_ctzv_tz_name_quirk() {
+        let clock = Arc::new(MockClock::default());
+        clock.set_zoned("2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap());
+        let quirks = Quirks { ctzv_tz_name: true, ..Default::default() };
+        let service = MiscService::new(quirks, clock);
+
+        assert_eq!(
+            service.current_time_update().to_string(),
+            "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles\r\n"
+        );
+    }
+
+    #[test]
+    fn test_current_time_update_omits_tz_name_with_android_delimiters() {
+        let clock = Arc::new(MockClock::default());
+        clock.set_zoned("2026-06-15T15:30:45-04:00[America/Port-au-Prince]".parse().unwrap());
+        let quirks = Quirks { ctzv_tz_name: true, ..Default::default() };
+        let service = MiscService::new(quirks, clock);
+
+        assert_eq!(service.current_time_update().to_string(), "%CTZV: 26/06/15:19:30:45-16:1\r\n");
+    }
+
+    #[test]
+    fn test_current_time_update_appends_trailing_colon_for_goldfish_37_without_tz_name() {
+        let clock = Arc::new(MockClock::default());
+        clock.set_zoned("2026-06-15T14:30:45-05:00[Etc/GMT+5]".parse().unwrap());
+        let quirks =
+            Quirks { ctzv_tz_name: true, goldfish_ril_37_or_earlier: true, ..Default::default() };
+        let service = MiscService::new(quirks, clock);
+
+        assert_eq!(service.current_time_update().to_string(), "%CTZV: 26/06/15:19:30:45-20:0:\r\n");
+    }
+
+    #[test]
+    fn test_current_time_update_preserves_tz_name_for_goldfish_37() {
+        let clock = Arc::new(MockClock::default());
+        clock.set_zoned("2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap());
+        let quirks =
+            Quirks { ctzv_tz_name: true, goldfish_ril_37_or_earlier: true, ..Default::default() };
+        let service = MiscService::new(quirks, clock);
+
+        assert_eq!(
+            service.current_time_update().to_string(),
+            "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles\r\n"
         );
     }
 
