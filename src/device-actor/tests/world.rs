@@ -86,6 +86,7 @@ struct WorldOptions {
     stats_interval: Option<std::time::Duration>,
     stats_file_to_cleanup: Option<std::path::PathBuf>,
     set_self_client: bool,
+    frontend_stats: Option<Arc<netsim_model::FrontendStats>>,
 }
 
 impl Default for WorldOptions {
@@ -97,6 +98,7 @@ impl Default for WorldOptions {
             stats_interval: None,
             stats_file_to_cleanup: None,
             set_self_client: true,
+            frontend_stats: None,
         }
     }
 }
@@ -127,11 +129,17 @@ pub(crate) struct WorldBuilder {
     startup_timeout: Option<time::Duration>,
     set_self_client: bool,
     stats_path: Option<std::path::PathBuf>,
+    frontend_stats: Option<Arc<netsim_model::FrontendStats>>,
 }
 
 impl WorldBuilder {
     pub(crate) fn stats_path(mut self, path: std::path::PathBuf) -> Self {
         self.stats_path = Some(path);
+        self
+    }
+
+    pub(crate) fn frontend_stats(mut self, stats: Arc<netsim_model::FrontendStats>) -> Self {
+        self.frontend_stats = Some(stats);
         self
     }
 
@@ -161,6 +169,7 @@ impl WorldBuilder {
                 stats_path: Some(stats_path),
                 stats_file_to_cleanup: cleanup_path,
                 set_self_client: self.set_self_client,
+                frontend_stats: self.frontend_stats,
                 ..Default::default()
             },
             state,
@@ -307,7 +316,7 @@ impl World {
             "0.0.0-test".to_string(),
             options.stats_path.clone(),
             options.stats_interval,
-            Arc::new(netsim_model::FrontendStats::default()),
+            options.frontend_stats.unwrap_or_default(),
         );
         if options.set_self_client {
             actor.set_self_client(client.clone());
@@ -345,6 +354,7 @@ impl World {
             startup_timeout: None,
             set_self_client: true,
             stats_path: None,
+            frontend_stats: None,
         }
     }
 
@@ -1482,6 +1492,16 @@ impl World {
         let mut wifi_stats_map = self.wifi_stats.lock().unwrap();
         wifi_stats_map.insert(chip_id, stats);
     }
+
+    pub(crate) async fn given_wifi_tx_frames_primed(&self, frames_tx: i32) {
+        let device_id = self.current_device_id.expect("No current device set in World");
+        let device =
+            self.client.get(device_id).await.expect("RPC failed").expect("Device not found");
+        let mut stats = netsim_proto::stats::WifiStats::new();
+        stats.set_hwsim_frames_tx(frames_tx);
+        self.given_mock_wifi_stats_for_chip(device.chips[0].id, stats);
+    }
+
     pub async fn then_wifi_stats_should_match<F>(&self, verifier: F)
     where
         F: FnOnce(&serde_json::Value),
