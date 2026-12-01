@@ -28,6 +28,7 @@ netsim_rust_library(
     test_deps = [
         "//src/actor-framework:testing",
         "//src/capture-api",
+        "//src/common",
         "@tempfile",
     ],
     deps = [
