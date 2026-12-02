@@ -19,7 +19,7 @@ use std::{
 
 use ap_actor::SharedKeyStore;
 use netsim_model::ChipId;
-use netsim_packets::{HwsimFrame, MacAddress};
+use netsim_packets::{HwsimCmd, HwsimFrame, MacAddress};
 use tracing::{info, warn};
 
 use crate::{
@@ -108,6 +108,29 @@ impl Medium {
         if let Some(client) = self.clients.get_mut(&client_id) {
             *client = Client::new();
         }
+    }
+
+    pub fn add_mac_addr(&self, chip_id: ChipId, raw_attrs: &[u8]) -> WifiResult<()> {
+        self.handle_mac_addr_cmd(chip_id, HwsimCmd::AddMacAddr, raw_attrs)
+    }
+
+    pub fn del_mac_addr(&self, chip_id: ChipId, raw_attrs: &[u8]) -> WifiResult<()> {
+        self.handle_mac_addr_cmd(chip_id, HwsimCmd::DelMacAddr, raw_attrs)
+    }
+
+    fn handle_mac_addr_cmd(
+        &self,
+        chip_id: ChipId,
+        cmd: HwsimCmd,
+        raw_attrs: &[u8],
+    ) -> WifiResult<()> {
+        super::utils::validate_mac_addr_attrs(cmd, raw_attrs, chip_id)?;
+        if !self.contains_client(chip_id.0) {
+            return Err(WifiError::Internal(Box::from(format!(
+                "client {chip_id} is missing for {cmd:?}"
+            ))));
+        }
+        Ok(())
     }
 
     pub fn contains_client(&self, client_id: u32) -> bool {
@@ -585,5 +608,44 @@ mod tests {
         medium.parse_action_frame(&second_peer_beacon.ieee80211);
 
         assert_eq!(p2p_create_group_count(&medium), Some(4));
+    }
+
+    #[test]
+    fn test_add_mac_addr_truncated_attrs_returns_client_error() {
+        let mut medium = new_error_stats_medium();
+        medium.add(ACTIVE_GROUP_CLIENT_ID);
+
+        let err = medium.add_mac_addr(ChipId(ACTIVE_GROUP_CLIENT_ID), &[0xFF]).unwrap_err();
+
+        assert!(matches!(err, WifiError::Client(_)));
+    }
+
+    #[test]
+    fn test_add_mac_addr_missing_transmitter_returns_client_error() {
+        use netsim_packets::HwsimAttrSet;
+
+        let mut medium = new_error_stats_medium();
+        medium.add(ACTIVE_GROUP_CLIENT_ID);
+        let mut builder = HwsimAttrSet::builder();
+        builder.receiver(&ACTIVE_GO_MAC);
+        let attrs = builder.build().unwrap().attributes;
+
+        let err = medium.add_mac_addr(ChipId(ACTIVE_GROUP_CLIENT_ID), &attrs).unwrap_err();
+
+        assert!(matches!(err, WifiError::Client(_)));
+    }
+
+    #[test]
+    fn test_del_mac_addr_missing_client_returns_internal_error() {
+        use netsim_packets::HwsimAttrSet;
+
+        let medium = new_error_stats_medium();
+        let mut builder = HwsimAttrSet::builder();
+        builder.transmitter(&STATION_MAC).receiver(&ACTIVE_GO_MAC);
+        let attrs = builder.build().unwrap().attributes;
+
+        let err = medium.del_mac_addr(ChipId(MISSING_UPSERT_CLIENT_ID), &attrs).unwrap_err();
+
+        assert!(matches!(err, WifiError::Internal(_)));
     }
 }
