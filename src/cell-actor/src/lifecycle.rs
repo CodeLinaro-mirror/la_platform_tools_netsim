@@ -14,7 +14,7 @@
 
 use actor_framework::{ActorLifecycle, ActorService, DynContext};
 use bytes::Bytes;
-use modem_rs::HostEvent;
+use hayes::HostEvent;
 use tracing::{error, info, warn};
 
 use crate::cell_actor::CellActor;
@@ -39,17 +39,21 @@ impl ActorLifecycle for CellActor {
         info!("Stream closed for chip {}", id);
         use actor_framework::ActorService;
         let _ = self.handle_delete(id, ctx).await;
-        ctx.abort(id);
+    }
+
+    async fn on_task_closed(&mut self, id: Self::Id, ctx: &mut DynContext<Self>) {
+        info!("Sink task closed for chip {}", id);
+        let _ = self.handle_delete(id, ctx).await;
     }
 
     async fn on_typed_stream(
         &mut self,
         id: usize,
-        event: modem_rs::HostEvent,
+        event: hayes::HostEvent,
         ctx: &mut DynContext<Self>,
     ) {
         if id == 0 {
-            self.handle_host_event(event, ctx).await;
+            self.handle_host_event(event, ctx);
         }
     }
 }
@@ -66,14 +70,13 @@ impl CellActor {
         }
     }
 
-    async fn handle_host_event(&mut self, event: HostEvent, ctx: &mut DynContext<Self>) {
+    fn handle_host_event(&mut self, event: HostEvent, ctx: &mut DynContext<Self>) {
         match event {
             HostEvent::SinkError(id) => {
-                let chip_id = netsim_model::ChipId(id);
-                warn!("Sink error for chip {}, deleting.", chip_id);
-                let _ = self.handle_delete(chip_id, ctx).await;
-                ctx.remove_stream(chip_id);
-                ctx.abort(chip_id);
+                warn!(
+                    chip_id = id,
+                    "Ignoring HostEvent::SinkError; sink teardown is handled via on_task_closed"
+                );
             }
 
             HostEvent::TimerRequest { chip_id: id, duration } => {

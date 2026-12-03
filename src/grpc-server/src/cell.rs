@@ -59,7 +59,9 @@ fn map_proto_reg_status(
         netsim_proto::cell::RegistrationStatus::EMERGENCY => {
             netsim_model::RegistrationStatus::Emergency
         }
-        _ => netsim_model::RegistrationStatus::Unknown,
+        netsim_proto::cell::RegistrationStatus::UNKNOWN => {
+            netsim_model::RegistrationStatus::Unknown
+        }
     }
 }
 
@@ -100,7 +102,7 @@ fn map_model_reg_status(
 fn map_model_to_proto_cell(chip_id: u32, cell_info: &netsim_model::Cell) -> Cell {
     let mut cell = Cell::new();
     cell.id = chip_id;
-    cell.state = cell_info.state.clone();
+    cell.state.clone_from(&cell_info.state);
     cell.ringing = cell.state == MODEM_STATE_RINGING;
     cell.sms_count = cell_info.sms_count;
     cell.rssi = cell_info.rssi;
@@ -112,7 +114,7 @@ fn map_model_to_proto_cell(chip_id: u32, cell_info: &netsim_model::Cell) -> Cell
         .iter()
         .map(|c| {
             let mut proto_call = netsim_proto::cell::Call::new();
-            proto_call.number = c.number.clone();
+            proto_call.number.clone_from(&c.number);
             proto_call.state = protobuf::EnumOrUnknown::new(match c.state {
                 netsim_model::CallState::Unknown => netsim_proto::cell::call::State::UNKNOWN,
                 netsim_model::CallState::Active => netsim_proto::cell::call::State::ACTIVE,
@@ -158,7 +160,7 @@ impl CellService for CellServiceImpl {
                     error!(%error, "Get cell failed");
                     let status = grpcio::RpcStatus::with_message(
                         grpcio::RpcStatusCode::NOT_FOUND,
-                        format!("Failed to get cell: {}", error),
+                        format!("Failed to get cell: {error}"),
                     );
                     let _ = sink.fail(status).await;
                 }
@@ -188,7 +190,7 @@ impl CellService for CellServiceImpl {
                     error!(%error, "List cells failed");
                     let status = grpcio::RpcStatus::with_message(
                         grpcio::RpcStatusCode::INTERNAL,
-                        format!("Failed to list cells: {}", error),
+                        format!("Failed to list cells: {error}"),
                     );
                     let _ = sink.fail(status).await;
                 }
@@ -252,12 +254,17 @@ impl CellService for CellServiceImpl {
                         netsim_proto::cell::set_network_technology::RadioTechnology::NR => {
                             netsim_model::RadioTechnology::Nr
                         }
-                        _ => netsim_model::RadioTechnology::Unknown,
+                        netsim_proto::cell::set_network_technology::RadioTechnology::UNKNOWN => {
+                            netsim_model::RadioTechnology::Unknown
+                        }
                     };
                     CellAction::SetNetworkTechnology { tech }
                 }
                 Some(netsim_proto::cell::execute_cell_request::Action::SetOperator(o)) => {
                     CellAction::SetOperator { operator: o.operator.clone() }
+                }
+                Some(netsim_proto::cell::execute_cell_request::Action::SetPhoneNumber(p)) => {
+                    CellAction::SetPhoneNumber { number: p.number }
                 }
                 Some(_) => {
                     let _ = sink
@@ -292,22 +299,15 @@ impl CellService for CellServiceImpl {
     }
 }
 
-fn find_chip_error<'a>(
-    mut err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a netsim_model::ChipError> {
-    loop {
-        if let Some(chip_err) = err.downcast_ref::<netsim_model::ChipError>() {
-            return Some(chip_err);
-        }
-        err = err.source()?;
-    }
-}
-
 fn execute_error_to_rpc_status(error: &netsim_model::ClientError) -> grpcio::RpcStatus {
-    match find_chip_error(error) {
+    match error.as_chip_error() {
         Some(netsim_model::ChipError::InvalidArguments(_)) => grpcio::RpcStatus::with_message(
             grpcio::RpcStatusCode::INVALID_ARGUMENT,
             format!("Invalid argument: {error}"),
+        ),
+        Some(netsim_model::ChipError::ChipNotFound(_)) => grpcio::RpcStatus::with_message(
+            grpcio::RpcStatusCode::NOT_FOUND,
+            format!("Chip not found: {error}"),
         ),
         _ => grpcio::RpcStatus::with_message(
             grpcio::RpcStatusCode::INTERNAL,
@@ -320,7 +320,8 @@ fn execute_error_to_rpc_status(error: &netsim_model::ClientError) -> grpcio::Rpc
 mod tests {
     use actor_framework::FrameworkError;
     use cell_actor::CellError;
-    use netsim_model::{ChipError, ClientError};
+    use grpcio::RpcStatusCode;
+    use netsim_model::{ChipError, ChipId, ClientError};
 
     use super::*;
 
@@ -333,7 +334,7 @@ mod tests {
 
         let status = execute_error_to_rpc_status(&error);
 
-        assert_eq!(status.code(), grpcio::RpcStatusCode::INVALID_ARGUMENT);
+        assert_eq!(status.code(), RpcStatusCode::INVALID_ARGUMENT);
         assert_eq!(
             status.message(),
             "Invalid argument: Framework error: Service error: Chip error: \
@@ -342,12 +343,46 @@ mod tests {
     }
 
     #[test]
+    fn test_execute_error_chip_not_found_maps_to_not_found() {
+        let error: ClientError =
+            FrameworkError::ServiceError(CellError::Chip(ChipError::ChipNotFound(ChipId(99))))
+                .into();
+
+        let status = execute_error_to_rpc_status(&error);
+
+        assert_eq!(status.code(), RpcStatusCode::NOT_FOUND);
+        assert_eq!(
+            status.message(),
+            "Chip not found: Framework error: Service error: Chip error: Chip not found error: 99"
+        );
+    }
+
+    #[test]
+    fn test_execute_error_direct_chip_not_found_maps_to_not_found() {
+        let error = ClientError::Chip(ChipError::ChipNotFound(ChipId(99)));
+
+        let status = execute_error_to_rpc_status(&error);
+
+        assert_eq!(status.code(), RpcStatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn test_execute_error_other_chip_error_maps_to_internal() {
+        let error: ClientError =
+            FrameworkError::ServiceError(CellError::Chip(ChipError::Unsupported)).into();
+
+        let status = execute_error_to_rpc_status(&error);
+
+        assert_eq!(status.code(), RpcStatusCode::INTERNAL);
+    }
+
+    #[test]
     fn test_execute_error_generic_maps_to_internal() {
         let error = ClientError::Send("connection refused".to_string());
 
         let status = execute_error_to_rpc_status(&error);
 
-        assert_eq!(status.code(), grpcio::RpcStatusCode::INTERNAL);
+        assert_eq!(status.code(), RpcStatusCode::INTERNAL);
         assert_eq!(
             status.message(),
             "Failed to execute action: Failed to send command: connection refused"

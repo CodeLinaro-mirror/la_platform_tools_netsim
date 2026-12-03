@@ -45,7 +45,9 @@ pub(crate) fn resolve_tx_power_dbm(settings: Option<&netsim_model::AdvertiseSett
             netsim_model::AdvertiseTxPower::Medium => -7,
             netsim_model::AdvertiseTxPower::High => 1,
         },
-        Some(netsim_model::TxPower::Dbm(dbm)) => (*dbm).clamp(i8::MIN as i32, i8::MAX as i32) as i8,
+        Some(netsim_model::TxPower::Dbm(dbm)) => {
+            (*dbm).clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8
+        }
         None => DEFAULT_TX_POWER_DBM,
     }
 }
@@ -103,7 +105,7 @@ pub(crate) fn construct_data(
     let mut uuids_128 = Vec::new();
 
     for service in &adv_data.services {
-        let hex_str = service.uuid.replace("-", "");
+        let hex_str = service.uuid.replace('-', "");
         if let Ok(mut uuid_bytes) = hex::decode(&hex_str) {
             uuid_bytes.reverse(); // UUIDs are little-endian in AD
             match uuid_bytes.len() {
@@ -112,6 +114,7 @@ pub(crate) fn construct_data(
                 16 => uuids_128.extend(uuid_bytes),
                 _ => {
                     tracing::error!(
+                        code = crate::err::Code::InvalidUuidLength as u32,
                         "Invalid UUID length {} bytes for advertising data, skipping",
                         uuid_bytes.len()
                     );
@@ -150,7 +153,7 @@ pub(crate) fn generate_legacy_address(chip_id: u32) -> String {
 
 /// Generates a default name for a beacon from a Chip ID.
 pub(crate) fn generate_default_name(chip_id: u32) -> String {
-    format!("Beacon-{}", chip_id)
+    format!("Beacon-{chip_id}")
 }
 
 // HCI Constants used for testing and packet parsing
@@ -274,6 +277,8 @@ mod tests {
 
     #[test]
     fn test_construct_data_with_invalid_service_uuid() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
         let mut adv_data = netsim_model::AdvertiseData::default();
         adv_data.services.push(netsim_model::Service {
             uuid: "180".to_string(), // Invalid odd-length string
@@ -286,6 +291,7 @@ mod tests {
         let data = construct_data(&adv_data, None, true);
         // Invalid services should be skipped. Only Flags remain.
         assert_eq!(data, FLAGS_DATA);
+        assert_eq!(table.snapshot(), vec![(crate::err::Code::InvalidUuidLength as u32, 1)]);
     }
 
     #[test]

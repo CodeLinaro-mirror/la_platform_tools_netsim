@@ -235,9 +235,11 @@ pub use ieee80211::{
 pub use ieee80211::{
     Ieee80211, MacAddress,
     action::{
-        ActionHeader, FTM_PARAM_ASAP, FTM_PARAM_LMR_FEEDBACK, FineTimingMeasurement, FtmRequest,
-        NanAttributeHeader, NanAttributeIterator, NanNdpHeader, NanSdaHeader,
-        VendorSpecificPublicActionHeader, category, dpp, nan, p2p, public_action,
+        ActionHeader, FRAME_CONTROL_ACTION, FTM_ACTION_FRAME_LEN, FTM_PARAM_ASAP,
+        FTM_PARAM_LMR_FEEDBACK, FineTimingMeasurement, FtmRequest, NanAttributeHeader,
+        NanAttributeIterator, NanNdpHeader, NanSdaHeader, SIFS_DURATION_PICOSECONDS,
+        VendorSpecificPublicActionHeader, build_ftm_response_frames, category,
+        decode_timestamp_48bit, dpp, encode_timestamp_48bit, nan, p2p, public_action,
     },
     eapol::{
         EAP_CODE_FAILURE, EAP_CODE_REQUEST, EAP_CODE_RESPONSE, EAP_CODE_SUCCESS, EAP_TYPE_IDENTITY,
@@ -313,8 +315,9 @@ pub mod link_layer {
         match packet_type {
             PacketType::Acl => data_slice.len() > 15,
             PacketType::Sco => data_slice.len() > 13,
-            PacketType::LeConnectedIsochronousPdu => data_slice.len() > 17,
-            PacketType::LeBroadcastIsochronousPdu => data_slice.len() > 17,
+            PacketType::LeConnectedIsochronousPdu | PacketType::LeBroadcastIsochronousPdu => {
+                data_slice.len() > 17
+            }
             PacketType::LeLegacyAdvertisingPdu => data_slice.len() > 16,
             PacketType::LeExtendedAdvertisingPdu => data_slice.len() > 22,
             PacketType::LePeriodicAdvertisingPdu => data_slice.len() > 35,

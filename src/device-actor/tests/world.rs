@@ -21,24 +21,58 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time,
 };
 
 use bytes::Bytes;
+use common::util::netsim_logger::ErrorStatsTable;
 use device_actor::{DeviceActor, DeviceClient, DeviceError};
-use device_api::{DeviceChipCreate, DeviceConfig, DeviceCreate, DeviceId, DeviceUpdate};
+use device_api::{
+    DeviceAddChip, DeviceChipCreate, DeviceConfig, DeviceCreate, DeviceId, DeviceUpdate,
+};
 use futures::{SinkExt, StreamExt};
 use link_api::MockLinkClient;
 use netsim_model::{
     BluetoothUpdate, ChipClient, ChipId, ChipKind, ChipUpdate, ChipVariantUpdate, ClientError,
     MockChipClient, Pose, RadioUpdate,
 };
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::instrument::WithSubscriber;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum FailingChipMode {
+    Delete,
+    DeleteNotFound,
+    Reset,
+    ResetNotFound,
+    GlobalStatsErr,
+    GlobalStatsInvalidBytes,
+    ServiceStatsErr,
+    ServiceStatsInvalidBytes,
+}
+
+type StreamTx = UnboundedSender<Bytes>;
+type StreamChip = (DeviceId, ChipId, StreamTx);
+type StreamAdd = (DeviceId, StreamTx);
 
 pub const DEFAULT_MANUFACTURER: &str = "Netsim";
 pub const UPDATED_MANUFACTURER: &str = "updated-manufacturer";
 pub const UPDATED_PRODUCT_NAME: &str = "updated-product-name";
 pub const MATCHED_MANUFACTURER: &str = "Matched-Vendor";
+
+#[derive(Clone, Default)]
+struct MockChipState {
+    chips: Arc<std::sync::Mutex<HashMap<ChipId, netsim_model::Chip>>>,
+    initial_chips: Arc<std::sync::Mutex<HashMap<ChipId, netsim_model::Chip>>>,
+    radio_stats: Arc<std::sync::Mutex<Vec<netsim_model::NetsimRadioStats>>>,
+    wifi_stats: Arc<std::sync::Mutex<HashMap<u32, netsim_proto::stats::WifiStats>>>,
+    updated_chips: Arc<std::sync::Mutex<Vec<ChipId>>>,
+    fail_create: Arc<AtomicBool>,
+}
 
 #[derive(Clone)]
 pub struct LinkTestState {
@@ -55,10 +89,110 @@ impl LinkTestState {
     }
 }
 
+/// Envelope metadata, pose, and radio state expected on a device's cellular chip.
+pub struct ExpectedCellularChip<'a> {
+    pub name: &'a str,
+    pub manufacturer: &'a str,
+    pub product_name: &'a str,
+    pub pose: Pose,
+    pub links: &'a [(ChipId, i8)],
+    pub enabled: bool,
+}
+
+struct WorldOptions {
+    startup_timeout: Option<std::time::Duration>,
+    idle_timeout: Option<std::time::Duration>,
+    stats_path: Option<std::path::PathBuf>,
+    stats_interval: Option<std::time::Duration>,
+    stats_file_to_cleanup: Option<std::path::PathBuf>,
+    set_self_client: bool,
+}
+
+impl Default for WorldOptions {
+    fn default() -> Self {
+        Self {
+            startup_timeout: None,
+            idle_timeout: None,
+            stats_path: None,
+            stats_interval: None,
+            stats_file_to_cleanup: None,
+            set_self_client: true,
+        }
+    }
+}
+
+struct MockClientState {
+    radio_stats: Arc<std::sync::Mutex<Vec<netsim_model::NetsimRadioStats>>>,
+    wifi_stats: Arc<std::sync::Mutex<HashMap<u32, netsim_proto::stats::WifiStats>>>,
+    link_state: LinkTestState,
+    mock_chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
+    updated_chips: Arc<std::sync::Mutex<Vec<netsim_model::ChipId>>>,
+}
+
+impl MockClientState {
+    fn new(link_state: LinkTestState) -> Self {
+        Self {
+            radio_stats: Default::default(),
+            wifi_stats: Default::default(),
+            link_state,
+            mock_chips: Default::default(),
+            updated_chips: Default::default(),
+        }
+    }
+}
+
+#[must_use]
+pub(crate) struct WorldBuilder {
+    failing_chip: Option<(ChipKind, FailingChipMode)>,
+    startup_timeout: Option<time::Duration>,
+    set_self_client: bool,
+    stats_path: Option<std::path::PathBuf>,
+}
+
+impl WorldBuilder {
+    pub(crate) fn stats_path(mut self, path: std::path::PathBuf) -> Self {
+        self.stats_path = Some(path);
+        self
+    }
+
+    pub(crate) async fn spawn(self) -> World {
+        let (link_client, link_state) = World::create_default_link_client_and_state();
+        let state = MockClientState::new(link_state);
+        let mut chip_clients = World::create_default_chip_clients_with_stats(
+            Arc::clone(&state.radio_stats),
+            Arc::clone(&state.wifi_stats),
+            Arc::clone(&state.mock_chips),
+            Arc::clone(&state.updated_chips),
+        );
+        if let Some((kind, mode)) = self.failing_chip {
+            chip_clients.insert(kind, Box::new(World::build_failing_mock_chip(mode)));
+        }
+        let (stats_path, cleanup_path) = if let Some(path) = self.stats_path {
+            (path, None)
+        } else {
+            let (path, _) = World::temp_stats_path();
+            (path.clone(), Some(path))
+        };
+        World::spawn_with_clients(
+            chip_clients,
+            link_client,
+            WorldOptions {
+                startup_timeout: self.startup_timeout,
+                stats_path: Some(stats_path),
+                stats_file_to_cleanup: cleanup_path,
+                set_self_client: self.set_self_client,
+                ..Default::default()
+            },
+            state,
+        )
+        .await
+    }
+}
+
 /// The BDD World for Device Actor tests.
 pub struct World {
     pub client: DeviceClient,
-    _actor_task: tokio::task::JoinHandle<()>,
+    actor_task: tokio::task::JoinHandle<()>,
     pub radio_stats: Arc<std::sync::Mutex<Vec<netsim_model::NetsimRadioStats>>>,
     pub wifi_stats: Arc<std::sync::Mutex<HashMap<u32, netsim_proto::stats::WifiStats>>>,
     pub last_radio_stats: Option<Vec<netsim_model::NetsimRadioStats>>,
@@ -72,11 +206,12 @@ pub struct World {
     pub mock_chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
     updated_chips: Arc<std::sync::Mutex<Vec<netsim_model::ChipId>>>,
     pub last_error: std::sync::Mutex<Option<ClientError>>,
+    cellular_fail_create: Arc<AtomicBool>,
 }
 
 impl Drop for World {
     fn drop(&mut self) {
-        self._actor_task.abort();
+        self.actor_task.abort();
         if let Some(path) = &self.stats_file_to_cleanup
             && path.exists()
         {
@@ -92,34 +227,43 @@ impl World {
         self.stats_file_to_cleanup = None;
     }
 
-    pub async fn new() -> Self {
+    pub(crate) async fn new_with_cellular() -> Self {
         let (link_client, link_state) = Self::create_default_link_client_and_state();
-        let radio_stats = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let wifi_stats = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let mock_chips = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let updated_chips = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let chip_clients = Self::create_default_chip_clients_with_stats(
-            radio_stats.clone(),
-            wifi_stats.clone(),
-            mock_chips.clone(),
-            updated_chips.clone(),
+        let state = MockClientState::new(link_state);
+        let chip_state = MockChipState {
+            chips: Arc::clone(&state.mock_chips),
+            radio_stats: Arc::clone(&state.radio_stats),
+            wifi_stats: Arc::clone(&state.wifi_stats),
+            updated_chips: Arc::clone(&state.updated_chips),
+            ..Default::default()
+        };
+        let mut clients = Self::create_default_chip_clients_with_stats(
+            Arc::clone(&state.radio_stats),
+            Arc::clone(&state.wifi_stats),
+            Arc::clone(&state.mock_chips),
+            Arc::clone(&state.updated_chips),
         );
+        let mut cell = MockChipClient::new();
+        Self::setup_mock_chip_client(&mut cell, chip_state.clone());
+        clients.insert(ChipKind::CELLULAR, Box::new(cell));
         let (stats_path, _) = Self::temp_stats_path();
-        Self::with_clients_internal(
-            chip_clients,
+        let mut world = Self::spawn_with_clients(
+            clients,
             link_client,
-            None,
-            None,
-            Some(stats_path.clone()),
-            None,
-            radio_stats,
-            wifi_stats,
-            link_state,
-            Some(stats_path),
-            mock_chips,
-            updated_chips,
+            WorldOptions {
+                stats_path: Some(stats_path.clone()),
+                stats_file_to_cleanup: Some(stats_path),
+                ..Default::default()
+            },
+            state,
         )
-        .await
+        .await;
+        world.cellular_fail_create = chip_state.fail_create;
+        world
+    }
+
+    pub async fn new() -> Self {
+        Self::builder().spawn().await
     }
 
     pub async fn new_with_stats(
@@ -127,29 +271,23 @@ impl World {
         interval: Option<std::time::Duration>,
     ) -> Self {
         let (link_client, link_state) = Self::create_default_link_client_and_state();
-        let radio_stats = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let wifi_stats = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let mock_chips = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let updated_chips = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = MockClientState::new(link_state);
         let chip_clients = Self::create_default_chip_clients_with_stats(
-            radio_stats.clone(),
-            wifi_stats.clone(),
-            mock_chips.clone(),
-            updated_chips.clone(),
+            Arc::clone(&state.radio_stats),
+            Arc::clone(&state.wifi_stats),
+            Arc::clone(&state.mock_chips),
+            Arc::clone(&state.updated_chips),
         );
-        Self::with_clients_internal(
+        Self::spawn_with_clients(
             chip_clients,
             link_client,
-            None,
-            None,
-            Some(path.clone()),
-            interval,
-            radio_stats,
-            wifi_stats,
-            link_state,
-            Some(path),
-            mock_chips,
-            updated_chips,
+            WorldOptions {
+                stats_path: Some(path.clone()),
+                stats_interval: interval,
+                stats_file_to_cleanup: Some(path),
+                ..Default::default()
+            },
+            state,
         )
         .await
     }
@@ -159,25 +297,17 @@ impl World {
         chip_clients: HashMap<ChipKind, Box<dyn ChipClient>>,
         link_client: MockLinkClient,
     ) -> Self {
-        let link_state = LinkTestState::new();
-        let radio_stats = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let wifi_stats = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let mock_chips = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let updated_chips = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = MockClientState::new(LinkTestState::new());
         let (stats_path, _) = Self::temp_stats_path();
-        Self::with_clients_internal(
+        Self::spawn_with_clients(
             chip_clients,
             link_client,
-            None,
-            None,
-            Some(stats_path.clone()),
-            None,
-            radio_stats,
-            wifi_stats,
-            link_state,
-            Some(stats_path),
-            mock_chips,
-            updated_chips,
+            WorldOptions {
+                stats_path: Some(stats_path.clone()),
+                stats_file_to_cleanup: Some(stats_path),
+                ..Default::default()
+            },
+            state,
         )
         .await
     }
@@ -190,11 +320,7 @@ impl World {
         idle_timeout: Option<std::time::Duration>,
         stats_path: Option<std::path::PathBuf>,
     ) -> Self {
-        let radio_stats = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let wifi_stats = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let mock_chips = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let updated_chips = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let link_state = LinkTestState::new();
+        let state = MockClientState::new(LinkTestState::new());
 
         // If stats_path is None, create a temp one to avoid pollution
         let (final_path, cleanup_path) = if let Some(p) = stats_path {
@@ -204,37 +330,27 @@ impl World {
             (Some(p.clone()), Some(p))
         };
 
-        Self::with_clients_internal(
+        Self::spawn_with_clients(
             chip_clients,
             link_client,
-            startup_timeout,
-            idle_timeout,
-            final_path,
-            None,
-            radio_stats,
-            wifi_stats,
-            link_state,
-            cleanup_path,
-            mock_chips,
-            updated_chips,
+            WorldOptions {
+                startup_timeout,
+                idle_timeout,
+                stats_path: final_path,
+                stats_file_to_cleanup: cleanup_path,
+                ..Default::default()
+            },
+            state,
         )
         .await
     }
 
-    /// Internal helper to create World
-    async fn with_clients_internal(
+    /// Internal helper to spawn World
+    async fn spawn_with_clients(
         chip_clients: HashMap<ChipKind, Box<dyn ChipClient>>,
         link_client: MockLinkClient,
-        startup_timeout: Option<std::time::Duration>,
-        idle_timeout: Option<std::time::Duration>,
-        stats_path: Option<std::path::PathBuf>,
-        stats_interval: Option<std::time::Duration>,
-        radio_stats: Arc<std::sync::Mutex<Vec<netsim_model::NetsimRadioStats>>>,
-        wifi_stats: Arc<std::sync::Mutex<HashMap<u32, netsim_proto::stats::WifiStats>>>,
-        link_state: LinkTestState,
-        stats_file_to_cleanup: Option<std::path::PathBuf>,
-        mock_chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
-        updated_chips: Arc<std::sync::Mutex<Vec<netsim_model::ChipId>>>,
+        options: WorldOptions,
+        state: MockClientState,
     ) -> Self {
         let (runner, client) = device_actor::new();
         let mut actor = DeviceActor::new(
@@ -242,32 +358,167 @@ impl World {
             Arc::new(AtomicU32::new(0)),
             None,
             Box::new(link_client),
-            startup_timeout,
-            idle_timeout,
+            options.startup_timeout,
+            options.idle_timeout,
             "0.0.0-test".to_string(),
-            stats_path.clone(),
-            stats_interval,
+            options.stats_path.clone(),
+            options.stats_interval,
             Arc::new(netsim_model::FrontendStats::default()),
         );
-        actor.set_self_client(client.clone());
-        let actor_task = tokio::spawn(runner.run(actor));
+        if options.set_self_client {
+            actor.set_self_client(client.clone());
+        }
+        let actor_fut = runner.run(actor);
+        // Avoid pinning NoSubscriber so late init_for_test() still reaches the actor.
+        let actor_task =
+            if tracing::dispatcher::get_default(|d| !d.is::<tracing::subscriber::NoSubscriber>()) {
+                tokio::spawn(actor_fut.with_current_subscriber())
+            } else {
+                tokio::spawn(actor_fut)
+            };
         World {
             client,
-            _actor_task: actor_task,
-            radio_stats,
-            wifi_stats,
+            actor_task,
+            radio_stats: state.radio_stats,
+            wifi_stats: state.wifi_stats,
             last_radio_stats: None,
-            stats_file_to_cleanup,
+            stats_file_to_cleanup: options.stats_file_to_cleanup,
             current_device_id: None,
             current_chip_id: None,
             transport_tx: None,
             device_config: None,
-            stats_path,
-            link_state,
-            mock_chips,
-            updated_chips,
+            stats_path: options.stats_path,
+            link_state: state.link_state,
+            mock_chips: state.mock_chips,
+            updated_chips: state.updated_chips,
             last_error: std::sync::Mutex::new(None),
+            cellular_fail_create: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn builder() -> WorldBuilder {
+        WorldBuilder {
+            failing_chip: None,
+            startup_timeout: None,
+            set_self_client: true,
+            stats_path: None,
+        }
+    }
+
+    pub fn given_with_failing_chip_client(k: ChipKind, m: FailingChipMode) -> WorldBuilder {
+        WorldBuilder { failing_chip: Some((k, m)), ..Self::builder() }
+    }
+
+    fn build_failing_mock_chip(mode: FailingChipMode) -> MockChipClient {
+        use FailingChipMode::*;
+        let not_found = |id| {
+            ClientError::from(actor_framework::FrameworkError::ServiceError(
+                netsim_model::ChipError::ChipNotFound(id),
+            ))
+        };
+        let chip_internal_err = || {
+            ClientError::from(netsim_model::ChipError::Internal(Box::new(std::io::Error::other(
+                "chip failure",
+            ))))
+        };
+        let rpc_err = || ClientError::Recv("channel closed".into());
+        let bytes_for = move |err_m, bad_m| match mode {
+            m if m == err_m => Err(rpc_err()),
+            m if m == bad_m => Ok(Some(vec![0xFF, 0xFF])),
+            _ => Ok(None),
+        };
+        let mut m = MockChipClient::new();
+        m.expect_clone_box().returning(move || Box::new(Self::build_failing_mock_chip(mode)));
+        m.expect_create().returning(|_, _| Ok(()));
+        m.expect_read().returning(|_| Ok(Default::default()));
+        m.expect_update().returning(|_, _| Ok(Default::default()));
+        m.expect_delete().returning(move |id| match mode {
+            Delete => Err(chip_internal_err()),
+            DeleteNotFound => Err(not_found(id)),
+            _ => Ok(()),
+        });
+        m.expect_reset().returning(move |id| match mode {
+            Reset => Err(chip_internal_err()),
+            ResetNotFound => Err(not_found(id)),
+            _ => Ok(Default::default()),
+        });
+        m.expect_read_statistics().returning(|| Ok(Box::from([])));
+        m.expect_get_global_stats()
+            .returning(move || bytes_for(GlobalStatsErr, GlobalStatsInvalidBytes));
+        m.expect_get_service_stats()
+            .returning(move || bytes_for(ServiceStatsErr, ServiceStatsInvalidBytes));
+        m
+    }
+
+    pub fn given_without_self_client_and_startup_timeout(millis: u64) -> WorldBuilder {
+        WorldBuilder {
+            startup_timeout: Some(time::Duration::from_millis(millis)),
+            set_self_client: false,
+            ..Self::builder()
+        }
+    }
+
+    pub async fn given_with_failing_link_client() -> Self {
+        let mut mock_link = MockLinkClient::new();
+        mock_link.expect_notify_chip_added().returning(|_, _| Err(ClientError::Send("err".into())));
+        mock_link.expect_notify_chip_removed().returning(|_| Err(ClientError::Send("err".into())));
+        mock_link.expect_reset().returning(|| Err(ClientError::Send("err".into())));
+        Self::with_clients(Self::create_default_chip_clients(), mock_link).await
+    }
+
+    pub(crate) fn given_isolated_error_stats()
+    -> (Arc<ErrorStatsTable>, common::util::netsim_logger::IsolatedErrorStatsGuard) {
+        common::util::netsim_logger::isolated_error_stats()
+    }
+
+    pub(crate) fn wifi_variant() -> device_api::ChipCreateVariant {
+        device_api::ChipCreateVariant::Wifi(Default::default())
+    }
+
+    pub fn uwb_variant() -> device_api::ChipCreateVariant {
+        device_api::ChipCreateVariant::Uwb(Default::default())
+    }
+
+    pub async fn when_try_reset_device(&self, id: DeviceId) {
+        let res = self.client.reset(Some(id)).await;
+        *self.last_error.lock().unwrap() = res.err();
+    }
+
+    pub fn then_reset_rejected_with_chip_errors(&self) {
+        let guard = self.last_error.lock().unwrap();
+        let err = guard.as_ref().and_then(|e| DeviceError::downcast_from(e));
+        assert!(
+            matches!(
+                err,
+                Some(DeviceError::ResetErrors { chip_reset_errors: e, .. }) if !e.is_empty()
+            ),
+            "Expected ResetErrors, got: {err:?}"
+        );
+    }
+
+    pub(crate) fn then_error_stats_recorded(table: &ErrorStatsTable, codes: &[u32]) {
+        assert_eq!(table.snapshot(), codes.iter().map(|&c| (c, 1)).collect::<Vec<_>>());
+    }
+
+    pub fn then_isolated_error_stats_delta(
+        table: &ErrorStatsTable,
+        before: &[(u32, u32)],
+        expected_codes: &[u32],
+    ) {
+        let mut expected: std::collections::BTreeMap<u32, u32> = before.iter().copied().collect();
+        for &code in expected_codes {
+            *expected.entry(code).or_default() += 1;
+        }
+        assert_eq!(table.snapshot(), expected.into_iter().collect::<Vec<_>>());
+    }
+
+    pub(crate) async fn then_stats_file_written(&self) {
+        let path = self.stats_path.as_ref().expect("Stats path not set in World");
+        assert!(Self::get_stats_from_file(path).await.is_object());
+    }
+
+    pub fn current_device_id(&self) -> DeviceId {
+        self.current_device_id.expect("current_device_id not set")
     }
 
     pub fn create_default_chip_clients() -> HashMap<ChipKind, Box<dyn ChipClient>> {
@@ -314,46 +565,39 @@ impl World {
         _kind: ChipKind,
     ) -> MockChipClient {
         let mut mock = MockChipClient::new();
-        let initial_chips = Arc::new(std::sync::Mutex::new(HashMap::new()));
         Self::setup_mock_chip_client(
             &mut mock,
-            mock_chips,
-            initial_chips,
-            radio_stats,
-            wifi_stats,
-            updated_chips,
+            MockChipState {
+                chips: mock_chips,
+                radio_stats,
+                wifi_stats,
+                updated_chips,
+                ..Default::default()
+            },
         );
         mock
     }
 
-    fn setup_mock_chip_client(
-        mock: &mut MockChipClient,
-        chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
-        initial_chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
-        radio_stats: Arc<std::sync::Mutex<Vec<netsim_model::NetsimRadioStats>>>,
-        wifi_stats: Arc<std::sync::Mutex<HashMap<u32, netsim_proto::stats::WifiStats>>>,
-        updated_chips: Arc<std::sync::Mutex<Vec<netsim_model::ChipId>>>,
-    ) {
-        let chips_clone = chips.clone();
-        let rs_clone = radio_stats.clone();
-        let ws_clone = wifi_stats.clone();
-        let initial_chips_clone = initial_chips.clone();
-        let updated_chips_clone = updated_chips.clone();
-        mock.expect_clone_box().returning(move || {
-            Self::create_shared_mock(
-                chips_clone.clone(),
-                initial_chips_clone.clone(),
-                rs_clone.clone(),
-                ws_clone.clone(),
-                updated_chips_clone.clone(),
-            )
-        });
+    fn setup_mock_chip_client(mock: &mut MockChipClient, state: MockChipState) {
+        let state_clone = state.clone();
+        mock.expect_clone_box().returning(move || Self::create_shared_mock(state_clone.clone()));
+        let MockChipState {
+            chips,
+            initial_chips,
+            radio_stats,
+            wifi_stats,
+            updated_chips,
+            fail_create,
+        } = state;
 
         let chips_create = chips.clone();
         let initial_chips_create = initial_chips.clone();
         mock.expect_create()
             .with(mockall::predicate::always(), mockall::predicate::always())
             .returning(move |id, params| {
+                if fail_create.load(Ordering::Relaxed) {
+                    return Err(ClientError::Send("simulated create failure".to_string()));
+                }
                 let mut chips = chips_create.lock().unwrap();
                 let mut chip = params.chip;
                 chip.id = id.0;
@@ -390,10 +634,10 @@ impl World {
                     chip.pose.orientation = *orient;
                 }
                 if let Some(mfr) = &patch.manufacturer {
-                    chip.manufacturer = mfr.clone();
+                    chip.manufacturer.clone_from(mfr);
                 }
                 if let Some(prod) = &patch.product_name {
-                    chip.product_name = prod.clone();
+                    chip.product_name.clone_from(prod);
                 }
                 if let Some(enabled) = patch.enabled {
                     chip.enabled = enabled;
@@ -412,8 +656,10 @@ impl World {
         let chips_delete = chips.clone();
         mock.expect_delete().returning(move |id| {
             let mut chips = chips_delete.lock().unwrap();
-            chips.remove(&id);
-            Ok(())
+            chips
+                .remove(&id)
+                .map(|_| ())
+                .ok_or(netsim_model::ClientError::Chip(netsim_model::ChipError::ChipNotFound(id)))
         });
         let chips_reset = chips.clone();
         let initial_chips_reset = initial_chips.clone();
@@ -459,22 +705,9 @@ impl World {
 
     /// Helper to create a mock that shares existing state (for clone_box of an
     /// ACTIVE client)
-    fn create_shared_mock(
-        chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
-        initial_chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
-        radio_stats: Arc<std::sync::Mutex<Vec<netsim_model::NetsimRadioStats>>>,
-        wifi_stats: Arc<std::sync::Mutex<HashMap<u32, netsim_proto::stats::WifiStats>>>,
-        updated_chips: Arc<std::sync::Mutex<Vec<netsim_model::ChipId>>>,
-    ) -> Box<MockChipClient> {
+    fn create_shared_mock(state: MockChipState) -> Box<MockChipClient> {
         let mut mock = MockChipClient::new();
-        Self::setup_mock_chip_client(
-            &mut mock,
-            chips,
-            initial_chips,
-            radio_stats,
-            wifi_stats,
-            updated_chips,
-        );
+        Self::setup_mock_chip_client(&mut mock, state);
         Box::new(mock)
     }
 
@@ -592,7 +825,7 @@ impl World {
         let mut params = Self::create_device_add_chip_params(
             device_guid.to_string(),
             chip_name.to_string(),
-            "".to_string(),
+            String::new(),
         );
         params.chip.kind = netsim_model::ChipKind::WIFI;
         params.chip.variant =
@@ -604,7 +837,7 @@ impl World {
         let mut params = Self::create_device_add_chip_params(
             device_guid.to_string(),
             chip_name.to_string(),
-            "".to_string(),
+            String::new(),
         );
         params.chip.kind = netsim_model::ChipKind::UWB;
         params.chip.variant =
@@ -779,37 +1012,135 @@ impl World {
         (device_id, tx)
     }
 
+    fn create_chip_params_with_device_name(
+        g: &str,
+        device_name: &str,
+        n: &str,
+        k: ChipKind,
+    ) -> DeviceAddChip {
+        let mut p = Self::create_device_add_chip_params(g.into(), n.into(), String::new());
+        p.device_config.name = device_name.into();
+        p.chip.kind = k;
+        p.chip.variant = Some(match k {
+            ChipKind::WIFI => netsim_model::ChipVariant::Wifi(Default::default()),
+            ChipKind::CELLULAR => netsim_model::ChipVariant::Cell(Default::default()),
+            other => panic!("unsupported chip kind: {other:?}"),
+        });
+        p
+    }
+
+    fn create_stream_params_with_device_name(
+        g: &str,
+        device_name: &str,
+        n: &str,
+        k: ChipKind,
+    ) -> (DeviceAddChip, StreamTx) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut p = Self::create_chip_params_with_device_name(g, device_name, n, k);
+        p.packet_stream = Some(Box::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)));
+        p.packet_sink = Some(Box::pin(futures::sink::drain().sink_map_err(std::io::Error::other)));
+        (p, tx)
+    }
+
     /// BDD Step: When I add a WiFi chip with an injected packet stream.
     pub async fn when_add_wifi_chip_with_stream(
         &self,
         device_guid: &str,
         chip_name: &str,
     ) -> (DeviceId, tokio::sync::mpsc::UnboundedSender<Bytes>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
-        let boxed_stream: netsim_model::PacketStream = Box::new(stream);
-        let sink = futures::sink::drain()
-            .sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::Other));
-        let boxed_sink: netsim_model::PacketSink = Box::pin(sink);
+        self.when_add_stream_chip(device_guid, chip_name, ChipKind::WIFI).await
+    }
 
-        let mut params = Self::create_device_add_chip_params(
-            device_guid.to_string(),
-            chip_name.to_string(),
-            "".to_string(),
-        );
-        params.chip.kind = netsim_model::ChipKind::WIFI;
-        params.chip.variant =
-            Some(netsim_model::ChipVariant::Wifi(netsim_model::Wifi { radio: Default::default() }));
-        params.packet_stream = Some(boxed_stream);
-        params.packet_sink = Some(boxed_sink);
+    pub(crate) async fn given_stream_chip_with_device_name(
+        &self,
+        g: &str,
+        device_name: &str,
+        n: &str,
+        k: ChipKind,
+    ) -> StreamChip {
+        let (params, tx) = Self::create_stream_params_with_device_name(g, device_name, n, k);
+        let (dev_id, chip_id) = self.client.add_chip_with_id(params).await.unwrap();
+        (dev_id, chip_id, tx)
+    }
 
-        let device_id = self.client.add_chip(params).await.unwrap();
-        (device_id, tx)
+    pub(crate) async fn given_stream_chip(&self, g: &str, n: &str, k: ChipKind) -> StreamChip {
+        self.given_stream_chip_with_device_name(g, "test-dev", n, k).await
+    }
+
+    pub(crate) async fn given_wifi_id(&self, guid: &str, name: &str) -> (DeviceId, ChipId) {
+        let dev_id = self.when_add_wifi_chip(guid, name).await;
+        (dev_id, self.given_first_chip_id(dev_id).await)
+    }
+
+    pub(crate) async fn when_add_stream_chip_with_device_name(
+        &self,
+        g: &str,
+        device_name: &str,
+        n: &str,
+        k: ChipKind,
+    ) -> StreamAdd {
+        let (dev_id, _, tx) = self.given_stream_chip_with_device_name(g, device_name, n, k).await;
+        (dev_id, tx)
+    }
+
+    pub(crate) async fn when_add_stream_chip(&self, g: &str, n: &str, k: ChipKind) -> StreamAdd {
+        let (dev_id, _, tx) = self.given_stream_chip(g, n, k).await;
+        (dev_id, tx)
+    }
+
+    pub(crate) async fn when_try_add_stream_chip(&self, guid: &str, name: &str, kind: ChipKind) {
+        let (params, _tx) =
+            Self::create_stream_params_with_device_name(guid, "test-dev", name, kind);
+        *self.last_error.lock().unwrap() = self.client.add_chip(params).await.err();
+    }
+
+    pub(crate) async fn when_try_add_chip_by_guid(&self, guid: &str, name: &str, kind: ChipKind) {
+        let params = Self::create_chip_params_with_device_name(guid, "test-dev", name, kind);
+        *self.last_error.lock().unwrap() = self.client.add_chip(params).await.err();
+    }
+
+    pub(crate) fn given_cellular_create_will_fail(&self) {
+        self.cellular_fail_create.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn when_restore_cellular_create(&self) {
+        self.cellular_fail_create.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn then_device_ids_match(&self, a: DeviceId, b: DeviceId) {
+        assert_eq!(a, b, "Expected device IDs {a:?} and {b:?} to match");
+    }
+
+    pub(crate) async fn then_chip_ok(&self, dev: DeviceId, old: ChipId, n: &str, k: ChipKind) {
+        let d = self.client.get(dev).await.unwrap().unwrap();
+        assert_eq!(d.chips.len(), 1);
+        let new_id = ChipId(d.chips[0].id);
+        assert_ne!(new_id, old);
+        self.then_mock_chip_present(old, false);
+        self.then_mock_chip_present(new_id, true);
+        self.then_device_has_chip(dev, new_id, n, k).await;
+    }
+
+    pub(crate) async fn then_coexists(&self, dev: DeviceId, other: ChipId, n: &str, k: ChipKind) {
+        let d = self.client.get(dev).await.unwrap().unwrap();
+        let chip = d.chips.iter().find(|c| c.kind == k && c.name == n).unwrap();
+        let id = ChipId(chip.id);
+        assert_ne!(other, id);
+        self.then_mock_chip_present(id, true);
+        assert_eq!(chip.kind, k);
+    }
+
+    pub(crate) async fn when_record_last_modified(&self) -> std::time::SystemTime {
+        self.given_recorded_last_modified().await
+    }
+
+    pub(crate) async fn when_advance_modification_clock(&self) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
     /// Checks if the actor task has finished (e.g. due to shutdown).
     pub fn is_actor_finished(&self) -> bool {
-        self._actor_task.is_finished()
+        self.actor_task.is_finished()
     }
 
     pub async fn then_actor_should_shutdown(&self) {
@@ -891,7 +1222,7 @@ impl World {
             std::thread::current().id(),
             time::SystemTime::now().duration_since(time::UNIX_EPOCH).unwrap().as_nanos()
         );
-        let filename = format!("netsim_session_stats_{}.json", unique_id);
+        let filename = format!("netsim_session_stats_{unique_id}.json");
         path.push(&filename);
         if path.exists() {
             let _ = std::fs::remove_file(&path);
@@ -915,7 +1246,7 @@ impl World {
             }
             tokio::time::sleep(Self::STATS_RETRY_INTERVAL).await;
         }
-        panic!("Stats file content mismatch or timeout. Last content: {}", last_content);
+        panic!("Stats file content mismatch or timeout. Last content: {last_content}");
     }
 
     /// Verifies the content of the stats file.
@@ -929,11 +1260,11 @@ impl World {
         assert_eq!(json["version"], expected_version, "version mismatch");
 
         let val = json["device_count"].as_u64().expect("device_count missing");
-        assert_eq!(val, expected_device_count as u64, "device_count mismatch");
+        assert_eq!(val, u64::from(expected_device_count), "device_count mismatch");
 
         let val =
             json["peak_concurrent_devices"].as_u64().expect("peak_concurrent_devices missing");
-        assert_eq!(val, expected_peak_devices as u64, "peak_concurrent_devices mismatch");
+        assert_eq!(val, u64::from(expected_peak_devices), "peak_concurrent_devices mismatch");
 
         let duration = json["duration_secs"].as_u64();
 
@@ -962,7 +1293,7 @@ impl World {
                     for s in radio_stats {
                         let id = s["device_id"].as_u64().unwrap_or(0);
                         let tx_count = s["tx_count"].as_u64().unwrap_or(0);
-                        if id == device_id.0 as u64 && tx_count > 0 {
+                        if id == u64::from(device_id.0) && tx_count > 0 {
                             found_any = true;
                         }
                     }
@@ -974,11 +1305,7 @@ impl World {
             tokio::time::sleep(Self::STATS_RETRY_INTERVAL).await;
         }
 
-        assert!(
-            !found_any,
-            "Radio stats should be absent for device {}, but were found.",
-            device_id
-        );
+        assert!(!found_any, "Radio stats should be absent for device {device_id}, but were found.");
     }
 
     pub async fn verify_radio_stats_persisted(
@@ -1006,14 +1333,14 @@ impl World {
             if content.is_empty() {
                 continue;
             }
-            last_content = content.clone();
+            last_content.clone_from(&content);
 
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
                 && let Some(radio_stats) = json["radio_stats"].as_array()
             {
                 for s in radio_stats {
                     let id = s["device_id"].as_u64().unwrap_or(0);
-                    if id != device_id.0 as u64 {
+                    if id != u64::from(device_id.0) {
                         continue;
                     }
 
@@ -1084,9 +1411,46 @@ impl World {
 
         assert!(
             found,
-            "Radio stats matching criteria not found for device {}. Last content: {}",
-            device_id, last_content
+            "Radio stats matching criteria not found for device {device_id}. Last content: {last_content}"
         );
+    }
+
+    pub(crate) async fn then_radio_stats_are(&self, dev: DeviceId, arch: u64, act: u64) {
+        let path = self.stats_path.as_ref().expect("Stats path not set in World");
+        let expected = vec![Some(arch), Some(act)];
+        let mut last_actual = Vec::new();
+        for _ in 0..Self::STATS_RW_RETRIES {
+            let json = Self::get_stats_from_file(path).await;
+            if let Some(radio_stats) = json["radio_stats"].as_array() {
+                last_actual = radio_stats
+                    .iter()
+                    .filter(|s| s["device_id"].as_u64() == Some(u64::from(dev.0)))
+                    .map(|s| s["tx_count"].as_u64())
+                    .collect();
+                if last_actual == expected {
+                    break;
+                }
+            }
+            tokio::time::sleep(Self::STATS_RETRY_INTERVAL).await;
+        }
+        assert_eq!(last_actual, expected, "radio_stats mismatch for device {dev}");
+    }
+
+    pub(crate) async fn given_tx(&self, dev: DeviceId, tx: &StreamTx, n: usize, p: &'static [u8]) {
+        for _ in 0..n {
+            tx.send(Bytes::from_static(p)).expect("send packet");
+        }
+        let poll = async {
+            while !self
+                .client
+                .get_radio_stats()
+                .await
+                .is_ok_and(|s| s.iter().any(|r| r.id == dev.0 && r.tx_count >= n as u64))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(500), poll).await.expect("timeout");
     }
 
     /// BDD Step: Given a device with a transport stream
@@ -1164,10 +1528,10 @@ impl World {
         let s = stats
             .iter()
             .find(|s| s.id == device_id)
-            .unwrap_or_else(|| panic!("No stats found for device {}", device_id));
+            .unwrap_or_else(|| panic!("No stats found for device {device_id}"));
 
-        assert_eq!(s.tx_bytes, expected_tx, "Tx bytes mismatch for device {}", device_id);
-        assert_eq!(s.rx_bytes, expected_rx, "Rx bytes mismatch for device {}", device_id);
+        assert_eq!(s.tx_bytes, expected_tx, "Tx bytes mismatch for device {device_id}");
+        assert_eq!(s.rx_bytes, expected_rx, "Rx bytes mismatch for device {device_id}");
     }
 
     /// Helper to setup mock for verifying radio stats
@@ -1185,8 +1549,8 @@ impl World {
         stats.tx_bytes = tx;
         stats.rx_bytes = rx;
         // Assume nonzero equals 1
-        stats.tx_count = if tx > 0 { 1 } else { 0 };
-        stats.rx_count = if rx > 0 { 1 } else { 0 };
+        stats.tx_count = u64::from(tx > 0);
+        stats.rx_count = u64::from(rx > 0);
 
         // Replace or Append
         if let Some(existing) = stats_vec.iter_mut().find(|s| s.id == device_id) {
@@ -1200,7 +1564,7 @@ impl World {
     pub async fn when_fetch_radio_stats(&mut self) {
         match self.client.get_radio_stats().await {
             Ok(stats) => self.last_radio_stats = Some(stats),
-            Err(e) => panic!("Failed to get radio stats: {}", e),
+            Err(e) => panic!("Failed to get radio stats: {e}"),
         }
     }
 
@@ -1260,16 +1624,16 @@ impl World {
 
         let device_stats = json["device_stats"]
             .as_array()
-            .expect(&format!("device_stats missing in JSON: {}", json));
+            .expect(&format!("device_stats missing in JSON: {json}"));
 
         let device_id = self.current_device_id.expect("No current_device_id").0;
 
         let ds = device_stats.iter().find(|s| {
             let id_val = s["device_id"].as_u64();
-            id_val == Some(device_id as u64)
+            id_val == Some(u64::from(device_id))
         });
 
-        assert!(ds.is_some(), "Stats for device {} not found in: {:?}", device_id, device_stats);
+        assert!(ds.is_some(), "Stats for device {device_id} not found in: {device_stats:?}");
         let ds = ds.unwrap();
 
         assert_eq!(ds["kind"], kind);
@@ -1639,6 +2003,142 @@ impl World {
         Self::with_clients(chip_clients, mock_link_client).await
     }
 
+    /// BDD Constructor: Given a running Device Actor whose cellular client, like `CellActor`,
+    /// answers every call with a synthetic `modem-<id>` chip that carries only radio state.
+    pub async fn given_with_stateful_cellular_mock() -> Self {
+        let modems: Arc<std::sync::Mutex<HashMap<ChipId, bool>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut mock = MockChipClient::new();
+
+        let modems_create = modems.clone();
+        mock.expect_create().returning(move |id, params| {
+            modems_create.lock().unwrap().insert(id, params.chip.enabled);
+            Ok(())
+        });
+
+        let modems_read = modems.clone();
+        mock.expect_read()
+            .returning(move |id| Self::synthetic_modem_chip(&modems_read, id, |_| {}));
+
+        let modems_update = modems.clone();
+        mock.expect_update().returning(move |id, patch| {
+            Self::synthetic_modem_chip(&modems_update, id, |enabled| {
+                if let Some(patched) = patch.enabled {
+                    *enabled = patched;
+                }
+            })
+        });
+
+        let modems_reset = modems.clone();
+        mock.expect_reset().returning(move |id| {
+            Self::synthetic_modem_chip(&modems_reset, id, |enabled| *enabled = true)
+        });
+
+        mock.expect_read_statistics().returning(|| Ok(Box::default()));
+
+        let mut chip_clients = HashMap::new();
+        chip_clients.insert(ChipKind::CELLULAR, Box::new(mock) as Box<dyn ChipClient>);
+        Self::with_clients(chip_clients, Self::create_default_link_client()).await
+    }
+
+    fn synthetic_modem_chip(
+        modems: &std::sync::Mutex<HashMap<ChipId, bool>>,
+        id: ChipId,
+        mutate: impl FnOnce(&mut bool),
+    ) -> Result<netsim_model::Chip, ClientError> {
+        let mut modems = modems.lock().unwrap();
+        let enabled = modems
+            .get_mut(&id)
+            .ok_or(ClientError::Chip(netsim_model::ChipError::ChipNotFound(id)))?;
+        mutate(enabled);
+        Ok(netsim_model::Chip {
+            id: id.0,
+            kind: ChipKind::CELLULAR,
+            name: format!("modem-{}", id.0),
+            enabled: *enabled,
+            variant: Some(netsim_model::ChipVariant::Cell(netsim_model::Cell {
+                radio: netsim_model::Radio { state: Some(*enabled), ..Default::default() },
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    }
+
+    /// BDD Step: Given a device created at a pose with a named cellular chip.
+    pub async fn given_cellular_device(
+        &self,
+        device_name: &str,
+        chip_name: &str,
+        manufacturer: &str,
+        product_name: &str,
+        pose: Pose,
+    ) -> DeviceId {
+        let params = DeviceCreate {
+            device_config: DeviceConfig::new(device_name.to_string(), true, pose, false),
+            chip: DeviceChipCreate {
+                name: chip_name.to_string(),
+                manufacturer: manufacturer.to_string(),
+                product_name: product_name.to_string(),
+                chip: device_api::ChipCreateVariant::Cell(Default::default()),
+            },
+        };
+        self.client.create_device(params).await.unwrap()
+    }
+
+    /// BDD Step: When I patch the device pose, optionally with a chip update.
+    pub async fn when_patch_device_pose_with_chip_update(
+        &self,
+        device_id: DeviceId,
+        pose: Pose,
+        chip_update: Option<ChipUpdate>,
+    ) {
+        let update = DeviceUpdate {
+            id: device_id.0,
+            pose: device_api::PoseUpdate {
+                position: Some(pose.position),
+                orientation: Some(pose.orientation),
+            },
+            chips: chip_update.map(|chip_update| vec![chip_update]),
+            ..Default::default()
+        };
+        self.when_update_device(device_id, update).await;
+    }
+
+    /// BDD Step: Then `get` and `list` both report the device's cellular chip with the expected
+    /// envelope metadata, pose, and radio state.
+    pub async fn then_cellular_chip_in_get_and_list_is(
+        &self,
+        device_id: DeviceId,
+        expected: &ExpectedCellularChip<'_>,
+    ) {
+        let from_get = self.client.get(device_id).await.unwrap().unwrap();
+        let from_list = self
+            .client
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|device| device.id == device_id.0)
+            .expect("device missing from list");
+        for (source, device) in [("get", from_get), ("list", from_list)] {
+            let chip = device
+                .chips
+                .iter()
+                .find(|chip| chip.kind == ChipKind::CELLULAR)
+                .expect(&format!("{source}: cellular chip missing"));
+            assert_eq!(chip.name, expected.name, "{source}: chip name");
+            assert_eq!(chip.manufacturer, expected.manufacturer, "{source}: manufacturer");
+            assert_eq!(chip.product_name, expected.product_name, "{source}: product name");
+            assert_eq!(chip.pose, expected.pose, "{source}: chip pose");
+            assert_eq!(chip.links, expected.links, "{source}: chip links");
+            assert_eq!(chip.enabled, expected.enabled, "{source}: chip enabled");
+            let Some(netsim_model::ChipVariant::Cell(cell)) = &chip.variant else {
+                panic!("{source}: expected a Cell variant, got {:?}", chip.variant);
+            };
+            assert_eq!(cell.radio.state, Some(expected.enabled), "{source}: cell radio state");
+        }
+    }
+
     /// BDD Step: Given a created device.
     pub async fn given_device_created(&self, device_name: &str) -> DeviceId {
         self.when_create_device(device_name).await
@@ -2006,16 +2506,29 @@ impl World {
         );
     }
 
+    pub(crate) fn then_error_is_duplicate_chip_of(
+        &self,
+        expected_kind: ChipKind,
+        expected_name: &str,
+    ) {
+        self.assert_duplicate_chip(Some(expected_kind), expected_name);
+    }
+
     /// BDD Step: Then the last error is DuplicateChip.
     pub fn then_error_is_duplicate_chip(&self, expected_name: &str) {
+        self.assert_duplicate_chip(None, expected_name);
+    }
+
+    fn assert_duplicate_chip(&self, expected_kind: Option<ChipKind>, expected_name: &str) {
         let err_guard = self.last_error.lock().unwrap();
         let err = err_guard.as_ref().expect("Expected error, but last_error was None");
         assert!(
             matches!(
                 DeviceError::downcast_from(err),
-                Some(DeviceError::DuplicateChip { name, .. }) if name == expected_name
+                Some(DeviceError::DuplicateChip { kind, name })
+                    if name == expected_name && expected_kind.is_none_or(|k| *kind == k)
             ),
-            "Expected DuplicateChip({expected_name}), got: {err:?}"
+            "Expected DuplicateChip({expected_kind:?}, {expected_name}), got: {err:?}"
         );
     }
 
@@ -2034,14 +2547,19 @@ impl World {
 
     /// BDD Step: Then the last error is ActorCommunicationError.
     pub fn then_error_is_actor_communication(&self) {
+        self.then_error_is_actor_communication_with("");
+    }
+
+    pub(crate) fn then_error_is_actor_communication_with(&self, expected_msg: &str) {
         let err_guard = self.last_error.lock().unwrap();
         let err = err_guard.as_ref().expect("Expected error, but last_error was None");
         assert!(
             matches!(
                 DeviceError::downcast_from(err),
-                Some(DeviceError::ActorCommunicationError(_))
+                Some(DeviceError::ActorCommunicationError(inner))
+                    if inner.to_string().contains(expected_msg)
             ),
-            "Expected ActorCommunicationError, got: {err:?}"
+            "Expected ActorCommunicationError containing '{expected_msg}', got: {err:?}"
         );
     }
 
@@ -2126,7 +2644,7 @@ impl World {
 
     /// BDD Step: When I release a keepalive lease.
     pub async fn when_release_keepalive(&self, id: u64) {
-        self.client.release_keepalive(id).await.unwrap()
+        self.client.release_keepalive(id).await.unwrap();
     }
 
     /// BDD Step: Given a running DeviceActor configured with startup and idle timeouts.

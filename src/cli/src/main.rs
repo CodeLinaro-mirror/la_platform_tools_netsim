@@ -15,6 +15,7 @@
 //! Command Line Interface for Netsim
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
+#![deny(unsafe_code)]
 
 mod ap;
 mod args;
@@ -73,7 +74,7 @@ fn perform_command(
         if let Err(error) = process_result(command, result, Some(req), verbose) {
             error!(%error);
             process_error = true;
-        };
+        }
     }
     if process_error {
         return Err("Not all requests were processed successfully.".into());

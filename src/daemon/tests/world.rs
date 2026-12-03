@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use std::{
+    collections::HashMap,
     io::Write as _,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
@@ -123,6 +124,13 @@ impl IsolatedChildOutput {
             "Expected discovery_dir {} to remain empty",
             self.discovery_dir().display()
         );
+    }
+
+    /// Then the isolated child wrote no `.ini` file in its discovery directory
+    /// (unlike `then_discovery_dir_is_empty`, `.lock` and `.init.lock` files
+    /// remain on disk after `IniFileUninitialized::drop`).
+    pub fn then_discovery_dir_has_no_ini_file(&self) {
+        assert_no_ini_files(self.discovery_dir());
     }
 
     /// Then the isolated child's captured stderr contains a `"netsim I "` log line with `info_msg`.
@@ -266,7 +274,7 @@ impl IsolatedChildOutput {
 fn expected_netsimd_temp_dir(android_tmp: &Path) -> PathBuf {
     #[cfg(not(target_os = "windows"))]
     {
-        android_tmp.join(format!("android-{}", SUBPROCESS_USER)).join("netsimd")
+        android_tmp.join(format!("android-{SUBPROCESS_USER}")).join("netsimd")
     }
     #[cfg(target_os = "windows")]
     {
@@ -375,6 +383,41 @@ fn assert_redacts_secret(log_text: &str, secret: &str, source: &str) {
     );
 }
 
+fn assert_no_ini_files(dir: &Path) {
+    let ini_files: Vec<String> = std::fs::read_dir(dir)
+        .expect("Failed to read discovery_dir")
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "ini")
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    assert!(
+        ini_files.is_empty(),
+        "Expected no .ini files in {}, found {ini_files:?}",
+        dir.display()
+    );
+}
+
+fn assert_tcp_forwarder_init_error(
+    result: Result<StartUpMode, daemon::RunResult>,
+    expected_port: u16,
+) {
+    let Err(daemon::RunResult::InitializationError(msg)) = result else {
+        panic!(
+            "Expected Err(RunResult::InitializationError) for TCP forwarder port {expected_port}, got {result:?}"
+        );
+    };
+    let expected_port_str = expected_port.to_string();
+    assert!(
+        msg.contains("TCP forwarder") && msg.contains(&expected_port_str),
+        "Expected TCP forwarder init error mentioning port {expected_port}, got: {msg}"
+    );
+}
+
 type IsolatedPacketStream = (
     grpcio::ClientDuplexSender<PacketRequest>,
     grpcio::ClientDuplexReceiver<netsim_proto::packet_streamer::PacketResponse>,
@@ -403,7 +446,7 @@ pub struct World {
     ws_port: Option<u16>,
     ws_client: Option<ManualWebSocketClient>,
     keepalive_streams: Vec<tokio::net::TcpStream>,
-    _temp_dir: PathBuf,
+    temp_dir: PathBuf,
 }
 
 impl Drop for World {
@@ -411,7 +454,7 @@ impl Drop for World {
         if let Some(task) = self.daemon_task.take() {
             task.abort();
         }
-        let _ = std::fs::remove_dir_all(&self._temp_dir);
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
 }
 
@@ -460,20 +503,23 @@ impl World {
         Self::new_with_args_in_dir(temp_dir, args).await
     }
 
+    fn init_test_logging() {
+        static LOG_INIT: std::sync::Once = std::sync::Once::new();
+        LOG_INIT.call_once(common::util::netsim_logger::init_for_test);
+    }
+
     /// Given a running Netsim Daemon started in an existing discovery
     /// directory, which lets scenarios pre-seed `netsim.ini` and its locks.
     pub async fn new_with_args_in_dir(temp_dir: PathBuf, args: daemon::Args) -> Self {
-        static LOG_INIT: std::sync::Once = std::sync::Once::new();
-        LOG_INIT.call_once(common::util::netsim_logger::init_for_test);
+        Self::init_test_logging();
 
         let startup_mode =
             NetsimDaemon::new_with_dirs(temp_dir.clone(), Self::with_test_ports(args))
                 .await
                 .expect("Failed to create daemon");
 
-        let daemon = match startup_mode {
-            StartUpMode::Owner(daemon) => daemon,
-            _ => panic!("Expected to start as Owner"),
+        let StartUpMode::Owner(daemon) = startup_mode else {
+            panic!("Expected to start as Owner");
         };
 
         let grpc_port = daemon.grpc_port().expect("NetsimDaemon has no gRPC port");
@@ -488,7 +534,7 @@ impl World {
         let wifi_client = daemon.wifi_client().clone();
 
         let env = SHARED_ENV.get_or_init(|| Arc::new(grpcio::Environment::new(1))).clone();
-        let ch = ChannelBuilder::new(Arc::clone(&env)).connect(&format!("localhost:{}", grpc_port));
+        let ch = ChannelBuilder::new(Arc::clone(&env)).connect(&format!("localhost:{grpc_port}"));
         let frontend_client = FrontendServiceClient::new(ch.clone());
         let access_point_client = AccessPointServiceClient::new(ch.clone());
         let nfc_client = NfcServiceClient::new(ch.clone());
@@ -513,12 +559,12 @@ impl World {
             ws_port,
             ws_client: None,
             keepalive_streams: Vec::new(),
-            _temp_dir: temp_dir,
+            temp_dir,
         }
     }
 
     pub fn get_temp_dir(&self) -> &std::path::Path {
-        &self._temp_dir
+        &self.temp_dir
     }
 
     /// Lets the OS assign random available ports unless a scenario set them or
@@ -547,6 +593,64 @@ impl World {
         args
     }
 
+    fn read_ini_map(dir: &Path, instance: u16) -> HashMap<String, String> {
+        let ini_path = dir.join(common::util::ini_file::get_ini_filename(instance));
+        let content = std::fs::read_to_string(&ini_path).expect("Failed to read netsim ini");
+        common::util::ini_file::parse_ini(
+            &content,
+            &common::util::ini_file::IniParserOptions::default(),
+        )
+        .expect("Failed to parse netsim ini")
+    }
+
+    /// Given an occupied IPv4 loopback TCP port held open for the lifetime of the returned guard.
+    pub fn given_occupied_loopback_port() -> (std::net::TcpListener, u16) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("Failed to bind occupied loopback TCP port");
+        let port = listener.local_addr().expect("Failed to read occupied loopback port").port();
+        (listener, port)
+    }
+
+    /// When netsimd starts in a fresh discovery directory with explicit `hci_port`,
+    /// `ws_port`, and `tcp_port`.
+    pub async fn when_daemon_starts_with_tcp_port(
+        hci_port: u16,
+        ws_port: u16,
+        tcp_port: u16,
+    ) -> (tempfile::TempDir, Result<StartUpMode, daemon::RunResult>) {
+        Self::init_test_logging();
+        let discovery_dir = tempfile::tempdir().expect("Failed to create temp discovery_dir");
+        let args = Self::with_isolated_owner_ports(daemon::Args {
+            logtostderr: true,
+            no_shutdown: true,
+            hci_port: Some(hci_port),
+            ws_port: Some(ws_port),
+            tcp_port: Some(tcp_port),
+            ..Default::default()
+        });
+        let result = NetsimDaemon::new_with_dirs(discovery_dir.path().to_path_buf(), args).await;
+        (discovery_dir, result)
+    }
+
+    /// Then startup failed with `InitializationError` mentioning `expected_port` and left no `.ini` file.
+    pub fn then_startup_failed_with_init_error_without_ini(
+        dir: &Path,
+        result: Result<StartUpMode, daemon::RunResult>,
+        expected_port: u16,
+    ) {
+        assert_tcp_forwarder_init_error(result, expected_port);
+        assert_no_ini_files(dir);
+    }
+
+    /// Then every loopback TCP port in `ports` can be rebound immediately.
+    pub fn then_loopback_ports_are_rebindable(ports: &[u16]) {
+        for &port in ports {
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap_or_else(|err| {
+                panic!("Expected loopback port {port} to be released after startup failure: {err}")
+            });
+        }
+    }
+
     /// Then `netsim_{instance}.ini` records non-zero ephemeral `hci.port` (and
     /// `test.port` under `cuttlefish`) distinct from the occupied default ports
     /// and matching the running daemon's bound ports.
@@ -557,13 +661,7 @@ impl World {
         #[cfg(feature = "cuttlefish")] occupied_test_port: u16,
     ) {
         let daemon = self.daemon.as_ref().expect("Daemon not available");
-        let ini_path = self._temp_dir.join(common::util::ini_file::get_ini_filename(instance));
-        let content = std::fs::read_to_string(&ini_path).expect("Failed to read netsim ini");
-        let ini_map = common::util::ini_file::parse_ini(
-            &content,
-            &common::util::ini_file::IniParserOptions::default(),
-        )
-        .expect("Failed to parse netsim ini");
+        let ini_map = Self::read_ini_map(&self.temp_dir, instance);
 
         let recorded_hci_port: u16 = ini_map
             .get("hci.port")
@@ -595,14 +693,14 @@ impl World {
 
     /// When another netsimd starts in this World's discovery directory
     pub async fn when_start_daemon_in_same_dir(&mut self, args: daemon::Args) -> StartUpMode {
-        NetsimDaemon::new_with_dirs(self._temp_dir.clone(), Self::with_test_ports(args))
+        NetsimDaemon::new_with_dirs(self.temp_dir.clone(), Self::with_test_ports(args))
             .await
             .expect("Failed to start another daemon")
     }
 
     /// Then netsim.ini advertises `grpc_port` and netsim.ini.lock is still held
     pub fn then_discovery_file_advertises_port(&self, grpc_port: u16) {
-        let ini_file = daemon::IniFile::new_for_dir(self._temp_dir.clone(), 1).unwrap();
+        let ini_file = daemon::IniFile::new_for_dir(self.temp_dir.clone(), 1).unwrap();
         match ini_file.try_acquire() {
             Ok(daemon::IniFileAccess::Reader(config)) => assert_eq!(config.grpc_port, grpc_port),
             other => panic!("Expected Reader({grpc_port}), got {other:?}"),
@@ -611,8 +709,8 @@ impl World {
 
     /// Then netsim.ini is gone and netsim.ini.lock can be acquired again
     pub fn then_discovery_files_released(&self) {
-        assert!(!self._temp_dir.join("netsim.ini").exists(), "netsim.ini was not removed");
-        let ini_file = daemon::IniFile::new_for_dir(self._temp_dir.clone(), 1).unwrap();
+        assert!(!self.temp_dir.join("netsim.ini").exists(), "netsim.ini was not removed");
+        let ini_file = daemon::IniFile::new_for_dir(self.temp_dir.clone(), 1).unwrap();
         assert!(
             matches!(ini_file.try_acquire(), Ok(daemon::IniFileAccess::Writer(_))),
             "netsim.ini.lock was not released"
@@ -676,7 +774,7 @@ impl World {
     fn run_isolated_child_test(
         module_path: &str,
         test_name: &str,
-        netsim_args: Option<&str>,
+        extra_env: &[(&str, &str)],
     ) -> IsolatedChildOutput {
         let android_tmp = tempfile::tempdir().expect("Failed to create temp ANDROID_TMP");
         let discovery_dir = tempfile::tempdir().expect("Failed to create temp discovery_dir");
@@ -698,8 +796,8 @@ impl World {
         for &var in SCRUBBED_ENV_VARS {
             cmd.env_remove(var);
         }
-        if let Some(netsim_args) = netsim_args {
-            cmd.env("NETSIM_ARGS", netsim_args);
+        for &(key, value) in extra_env {
+            cmd.env(key, value);
         }
 
         let mut child = ChildKillGuard::new(cmd.spawn().unwrap_or_else(|err| {
@@ -730,8 +828,7 @@ impl World {
                             &netsimd_temp,
                         );
                         panic!(
-                            "Isolated child test {exact_filter} timed out after {:?}; wait={wait_status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\nlogs:\n{logs}",
-                            SUBPROCESS_TIMEOUT,
+                            "Isolated child test {exact_filter} timed out after {SUBPROCESS_TIMEOUT:?}; wait={wait_status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\nlogs:\n{logs}"
                         );
                     }
                     std::thread::sleep(SUBPROCESS_POLL_INTERVAL);
@@ -852,7 +949,9 @@ impl World {
             });
             return None;
         }
-        Some(Self::run_isolated_child_test(module_path, test_name, netsim_args))
+        let extra_env: Vec<(&str, &str)> =
+            netsim_args.into_iter().map(|args| ("NETSIM_ARGS", args)).collect();
+        Some(Self::run_isolated_child_test(module_path, test_name, &extra_env))
     }
 
     /// Two-phase isolated child test entry point that starts `NetsimDaemon` with
@@ -872,7 +971,64 @@ impl World {
             });
             return None;
         }
-        Some(Self::run_isolated_child_test(module_path, test_name, None))
+        Some(Self::run_isolated_child_test(module_path, test_name, &[]))
+    }
+
+    /// Two-phase isolated child probe that starts `NetsimDaemon` with `NETSIM_TCP_PORT`
+    /// set to `port` (an occupied IPv4 loopback port) and asserts `InitializationError`.
+    pub fn when_run_child_tcp_env_bind_conflict_probe(
+        module_path: &str,
+        test_name: &str,
+        port: u16,
+    ) -> Option<IsolatedChildOutput> {
+        if Self::is_isolated_child_for(test_name) {
+            let expected_port: u16 = std::env::var("NETSIM_TCP_PORT")
+                .expect("NETSIM_TCP_PORT must be set in child process")
+                .parse()
+                .expect("NETSIM_TCP_PORT must be a valid u16");
+            let args = Self::with_isolated_owner_ports(daemon::Args {
+                logtostderr: true,
+                no_shutdown: true,
+                tcp_port: None,
+                ..Default::default()
+            });
+            Self::run_child_daemon_probe(args, |result| {
+                assert_tcp_forwarder_init_error(result, expected_port);
+            });
+            return None;
+        }
+        let port_str = port.to_string();
+        Some(Self::run_isolated_child_test(
+            module_path,
+            test_name,
+            &[("NETSIM_TCP_PORT", &port_str)],
+        ))
+    }
+
+    /// Then `netsim.ini` in `SUBPROCESS_DISCOVERY_DIR_ENV` records a non-zero
+    /// `tcp.port` under `cuttlefish` and omits `tcp.port` on standard platforms.
+    pub fn then_child_ini_records_platform_tcp_policy() {
+        let discovery_dir = PathBuf::from(
+            std::env::var_os(SUBPROCESS_DISCOVERY_DIR_ENV)
+                .expect("SUBPROCESS_DISCOVERY_DIR_ENV must be set in child process"),
+        );
+        let ini_map = Self::read_ini_map(&discovery_dir, 1);
+        #[cfg(feature = "cuttlefish")]
+        {
+            let port: u16 = ini_map
+                .get("tcp.port")
+                .expect("tcp.port must be recorded in netsim.ini under cuttlefish")
+                .parse()
+                .expect("tcp.port must be u16");
+            assert!(port > 0, "Expected non-zero tcp.port in netsim.ini, got {port}");
+        }
+        #[cfg(not(feature = "cuttlefish"))]
+        {
+            assert!(
+                !ini_map.contains_key("tcp.port"),
+                "Did not expect tcp.port in netsim.ini without cuttlefish, got {ini_map:?}"
+            );
+        }
     }
 
     /// When I call reset
@@ -1014,8 +1170,8 @@ impl World {
             let result =
                 tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), task).await;
             match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => panic!("Daemon task failed: {}", e),
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => panic!("Daemon task failed: {e}"),
                 Err(e) => panic!("Daemon failed to shut down within timeout: {e}"),
             }
         } else {
@@ -1102,7 +1258,7 @@ impl World {
         let chips: Vec<_> =
             device.chips.iter().filter(|c| c.kind == EnumOrUnknown::new(kind)).collect();
 
-        assert!(!chips.is_empty(), "No chips of kind {:?} found", kind);
+        assert!(!chips.is_empty(), "No chips of kind {kind:?} found");
 
         for chip in chips {
             let state = match kind {
@@ -1129,7 +1285,7 @@ impl World {
     /// When I patch the capture state of a chip
     pub async fn when_patch_capture(&mut self, chip_id: u32, enabled: bool) {
         self.capture_client
-            .patch_capture(netsim_model::ChipId::from(chip_id), enabled)
+            .update_capture(netsim_model::ChipId::from(chip_id), enabled)
             .await
             .expect("Failed to patch capture");
     }
@@ -1144,8 +1300,7 @@ impl World {
 
         assert_eq!(
             capture.enabled, expected,
-            "Capture expected for chip {} should be {}",
-            chip_id, expected
+            "Capture expected for chip {chip_id} should be {expected}"
         );
     }
 
@@ -1315,7 +1470,7 @@ impl World {
     /// Then I verify an Access Point exists by SSID
     pub async fn then_access_point_exists_by_ssid(&mut self, ssid: &str) {
         let aps = self.when_list_access_points().await;
-        assert!(aps.iter().any(|a| a.ssid == ssid), "AP with SSID {} not found in list", ssid);
+        assert!(aps.iter().any(|a| a.ssid == ssid), "AP with SSID {ssid} not found in list");
     }
 
     /// Then I verify an Access Point matches by SSID

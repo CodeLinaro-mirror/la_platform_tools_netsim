@@ -17,7 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 use actor_framework::DynContext;
 use ap_actor::{ApClient, SharedKeyStore};
 use netsim_model::{Chip, ChipId, NetsimRadioStats};
-use netsim_packets::Ieee80211;
+use netsim_packets::{HwsimFrame, Ieee80211};
 use netsim_proto::stats::WifiIpcStats as ProtoWifiIpcStats;
 use slirp_actor::SlirpClient;
 use tokio::sync::mpsc::UnboundedSender;
@@ -78,6 +78,8 @@ pub struct WifiActor {
     // Gateway for Infra packets (Tap or Slirp)
     pub(crate) gateway: Box<dyn GatewayTrait>,
     pub(crate) forward_host_mdns: bool,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) test_mdns_socket: Option<tokio::net::UdpSocket>,
 }
 
 impl WifiActor {
@@ -129,7 +131,8 @@ impl WifiActor {
     ) -> Self {
         let medium = Medium::new(
             shared_keys.clone(),
-            crate::stats::WifiStats::new(clock),
+            crate::stats::WifiStats::new(Arc::clone(&clock)),
+            clock,
             Arc::new(crate::DebugArgs::default()),
         );
 
@@ -145,7 +148,18 @@ impl WifiActor {
             to_ap: None,
             gateway,
             forward_host_mdns,
+            #[cfg(any(test, feature = "testing"))]
+            test_mdns_socket: None,
         }
+    }
+
+    /// Uses a caller-provided UDP socket for host mDNS forwarding instead of
+    /// binding the default multicast socket.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_host_mdns_socket(mut self, socket: tokio::net::UdpSocket) -> Self {
+        self.forward_host_mdns = false;
+        self.test_mdns_socket = Some(socket);
+        self
     }
 
     pub(crate) async fn handle_delete_impl(
@@ -172,7 +186,7 @@ impl WifiActor {
 
             Ok(())
         } else {
-            Err(WifiError::Internal(Box::from(format!("Chip {} not found", id))))
+            Err(WifiError::Internal(Box::from(format!("Chip {id} not found"))))
         }
     }
 
@@ -182,6 +196,24 @@ impl WifiActor {
                 let _ = sender.send(packet);
             }
         }
+    }
+
+    fn ack_and_flush_ftm(
+        &mut self,
+        chip_id: u32,
+        frame: &HwsimFrame,
+        acked: bool,
+        responses: Vec<bytes::Bytes>,
+    ) {
+        let res = self.medium.ack_frame(chip_id, frame, acked, &mut self.out_queue);
+        self.medium.wifi_stats.log_outcome(res, |_, ()| {});
+        if acked {
+            for resp in responses {
+                let res = self.medium.transmit_from_infra(&resp, &mut self.out_queue);
+                self.medium.wifi_stats.log_outcome(res, |_, ()| {});
+            }
+        }
+        self.flush_out_queue();
     }
 
     #[allow(clippy::collapsible_if)]
@@ -232,45 +264,44 @@ impl WifiActor {
                                         "Failed to send to AP: {e}"
                                     )))
                                 }),
-                                |stats, _| stats.incr_hostapd_frames_tx(),
+                                |stats, ()| stats.incr_hostapd_frames_tx(),
                             );
                         }
                     }
                     InfraTarget::Slirp => {
-                        self.route_to_infra(chip_id, tx_state.get_ieee80211()).await
+                        self.route_to_infra(chip_id, tx_state.get_ieee80211()).await;
                     }
                     InfraTarget::None => {
-                        let ieee80211 = tx_state.get_ieee80211();
+                        let frame = tx_state.get_ieee80211();
                         if tx_state.stations
-                            && ieee80211.is_mgmt()
-                            && ieee80211.stype() == netsim_packets::management_subtype::ACTION
+                            && crate::ftm::parse_ftm_request(frame).is_some()
                             && let Some(peer_id) =
-                                self.medium.get_station_chip_id(&ieee80211.get_destination())
+                                self.medium.get_station_chip_id(&frame.get_destination())
                             && let (Some(initiator), Some(responder)) = (
                                 self.active_chips.get(&ChipId(chip_id)),
                                 self.active_chips.get(&ChipId(peer_id)),
                             )
-                            && let Some(responses) = crate::ftm::handle_ftm_request(
-                                ieee80211,
-                                &initiator.pose.position,
-                                &responder.pose.position,
-                            )
                         {
-                            debug!("Simulated FTM Response from {} to {}", peer_id, chip_id);
-                            let res = self.medium.ack_frame(
-                                chip_id,
-                                &tx_state.frame,
-                                true,
-                                &mut self.out_queue,
-                            );
-                            self.medium.wifi_stats.log_outcome(res, |_, _| {});
-                            for resp in responses {
-                                self.out_queue.push((chip_id, resp));
-                            }
-                            self.flush_out_queue();
-                            // Suppress generic transmission.
-                            // Act as a Hardware Offload/Medium Interception to
-                            // ensure ONLY the simulated FTM response is sent.
+                            let acked = self.medium.enabled(chip_id).unwrap_or(false)
+                                && self.medium.enabled(peer_id).unwrap_or(false)
+                                && self.medium.is_client_reachable_on_freq(
+                                    ChipId(peer_id),
+                                    tx_state.frame.attrs.freq,
+                                );
+                            let responses = if acked {
+                                debug!("Simulated FTM Response from {peer_id} to {chip_id}");
+                                crate::ftm::handle_ftm_request(
+                                    frame,
+                                    &initiator.pose.position,
+                                    &responder.pose.position,
+                                )
+                                .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            self.ack_and_flush_ftm(chip_id, &tx_state.frame, acked, responses);
+                            // Early return suppresses generic medium forwarding of
+                            // intercepted FTM request.
                             return;
                         }
                     }
@@ -297,7 +328,7 @@ impl WifiActor {
                 {
                     slice.rotate_right(1);
                 }
-                self.medium.wifi_stats.log_outcome(res, |_, _| {});
+                self.medium.wifi_stats.log_outcome(res, |_, ()| {});
             }
             Err(e) => {
                 self.medium.wifi_stats.log_and_incr_err_count(&e);
@@ -311,7 +342,7 @@ impl WifiActor {
         self.medium.wifi_stats.incr_hostapd_frames_rx();
         if !packet.is_empty() {
             let res = self.medium.transmit_from_infra(&packet, &mut self.out_queue);
-            self.medium.wifi_stats.log_outcome(res, |_, _| {});
+            self.medium.wifi_stats.log_outcome(res, |_, ()| {});
         }
         self.flush_out_queue();
     }

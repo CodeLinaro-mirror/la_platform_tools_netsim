@@ -119,11 +119,11 @@ py_test(
 )
 
 py_test(
-    name = "err_code_sites_test",
-    srcs = [
-        "scripts/err_code_sites.py",
-        "scripts/err_code_sites_test.py",
+    name = "credential_helper_test",
+    srcs = ["scripts/credential_helper_test.py"],
+    data = [
+        "scripts/credential_helper.cmd",
+        "scripts/credential_helper.sh",
     ],
-    imports = ["scripts"],
-    main = "scripts/err_code_sites_test.py",
+    main = "scripts/credential_helper_test.py",
 )

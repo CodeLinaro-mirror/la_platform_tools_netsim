@@ -15,13 +15,14 @@
 use std::cmp::max;
 
 use common::util::time_display::TimeDisplay;
+use netsim_model::ChipId;
 use netsim_proto::{frontend, model};
 use netsim_rest_api::CaptureInfo;
 use protobuf::MessageField;
 
 use crate::{
     args::{self, Beacon, BeaconCreate, Command, Link, OnOffState},
-    display::LinkChipIdDisplay,
+    display::{format_link_chip_id, format_optional_link_chip_id},
     grpc_client::{GrpcRequest, GrpcResponse},
 };
 
@@ -29,20 +30,20 @@ pub(crate) fn print_beacon_patch_ble_verbose(args: &args::BeaconPatchBle) {
     if let Some(advertise_mode) = &args.settings.advertise_mode {
         match advertise_mode {
             args::Interval::Mode(mode) => {
-                println!("Set advertise mode to {mode:#?}")
+                println!("Set advertise mode to {mode:#?}");
             }
             args::Interval::Milliseconds(ms) => {
-                println!("Set advertise interval to {ms} ms")
+                println!("Set advertise interval to {ms} ms");
             }
         }
     }
     if let Some(tx_power_level) = &args.settings.tx_power_level {
         match tx_power_level {
             args::TxPower::Level(level) => {
-                println!("Set transmit power level to {level:#?}")
+                println!("Set transmit power level to {level:#?}");
             }
             args::TxPower::Dbm(dbm) => {
-                println!("Set transmit power level to {dbm} dBm")
+                println!("Set transmit power level to {dbm} dBm");
             }
         }
     }
@@ -53,13 +54,13 @@ pub(crate) fn print_beacon_patch_ble_verbose(args: &args::BeaconPatchBle) {
         println!("Set timeout to {timeout} ms");
     }
     if args.advertise_data.include_device_name {
-        println!("Added the device's name to the advertise packet")
+        println!("Added the device's name to the advertise packet");
     }
     if args.advertise_data.include_tx_power_level {
-        println!("Added the beacon's transmit power level to the advertise packet")
+        println!("Added the beacon's transmit power level to the advertise packet");
     }
     if args.advertise_data.manufacturer_data.is_some() {
-        println!("Added manufacturer data to the advertise packet")
+        println!("Added manufacturer data to the advertise packet");
     }
 }
 
@@ -105,8 +106,8 @@ impl args::Command {
                     {
                         println!(
                             "Successfully created link (Sender: {}, Receiver: {}, Type: {:?})",
-                            LinkChipIdDisplay(match_link.sender_id),
-                            LinkChipIdDisplay(match_link.receiver_id),
+                            format_link_chip_id(ChipId(match_link.sender_id)),
+                            format_link_chip_id(ChipId(match_link.receiver_id)),
                             match_link.kind
                         );
                     }
@@ -128,8 +129,8 @@ impl args::Command {
 
                         println!(
                             "Successfully patched RSSI for link (Sender: {}, Receiver: {}, Type: {}) to {}.",
-                            LinkChipIdDisplay(sender.unwrap_or(0)),
-                            LinkChipIdDisplay(receiver.unwrap_or(0)),
+                            format_optional_link_chip_id(sender.map(ChipId)),
+                            format_optional_link_chip_id(receiver.map(ChipId)),
                             args.chip_kind,
                             rssi
                         );
@@ -149,8 +150,8 @@ impl args::Command {
 
                         println!(
                             "Successfully deleted RSSI for link (Sender: {}, Receiver: {}, Type: {}).",
-                            LinkChipIdDisplay(sender.unwrap_or(0)),
-                            LinkChipIdDisplay(receiver.unwrap_or(0)),
+                            format_optional_link_chip_id(sender.map(ChipId)),
+                            format_optional_link_chip_id(receiver.map(ChipId)),
                             args.chip_kind
                         );
                     }

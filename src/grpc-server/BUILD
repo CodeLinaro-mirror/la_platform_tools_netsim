@@ -21,11 +21,13 @@ netsim_rust_library(
     srcs = glob(["src/*.rs"]),
     crate_name = "grpc_server",
     edition = "2024",
+    pedantic_clippy = True,
     proc_macro_deps = [
         "@async-trait",
     ],
     test_deps = [
         "//src/actor-framework:testing",
+        "//src/capture-api",
         "@tempfile",
     ],
     deps = [

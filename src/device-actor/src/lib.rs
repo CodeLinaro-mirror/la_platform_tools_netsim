@@ -20,10 +20,13 @@
 //! and their associated chips.
 
 mod device_actor;
+pub mod err;
 mod error;
 mod lifecycle;
 mod service;
 mod stats;
+#[cfg(test)]
+mod test_utils;
 mod utils;
 
 pub mod client;

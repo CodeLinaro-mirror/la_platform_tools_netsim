@@ -171,7 +171,7 @@ pub struct World {
     error_stats: Arc<ErrorStatsTable>,
     notify_behavior: Arc<Mutex<NotifyBehavior>>,
     notify_called_rx: mpsc::UnboundedReceiver<()>,
-    _actor_task: tokio::task::JoinHandle<()>,
+    actor_task: tokio::task::JoinHandle<()>,
     // Keeps >= 2 live Dispatchers so tracing_core Rebuilder::JustOne cannot
     // cache Interest::never() when parallel NoSubscriber tests run.
     _multi_dispatch_guard: Option<tracing::Dispatch>,
@@ -179,7 +179,7 @@ pub struct World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        self._actor_task.abort();
+        self.actor_task.abort();
     }
 }
 
@@ -202,7 +202,7 @@ impl World {
         // Spawn actor
         let actor = UwbActor::new(device_client.clone());
         let error_stats = Arc::new(ErrorStatsTable::new());
-        let (_actor_task, _multi_dispatch_guard) = if record_error_stats {
+        let (actor_task, multi_dispatch_guard) = if record_error_stats {
             let guard = tracing::Dispatch::new(tracing_subscriber::registry());
             let subscriber = tracing_subscriber::registry()
                 .with(ErrorStatsLayer::with_table(Arc::clone(&error_stats)));
@@ -220,8 +220,8 @@ impl World {
             error_stats,
             notify_behavior,
             notify_called_rx,
-            _actor_task,
-            _multi_dispatch_guard,
+            actor_task,
+            _multi_dispatch_guard: multi_dispatch_guard,
         }
     }
 
@@ -430,18 +430,15 @@ impl World {
         assert_eq!(ntf.device_state, uci::DeviceState::DeviceStateReady);
     }
 
+    pub(crate) async fn when_chip_moves_to(&self, chip_id: ChipId, pos: Position) {
+        let pose = netsim_model::PoseUpdate { position: Some(pos), orientation: None };
+        let update = ChipUpdate { pose, ..Default::default() };
+        self.client.update(chip_id, update).await.expect("Failed to set chip position");
+    }
+
     pub async fn given_a_chip_at(&mut self, chip_id: u32, pos: netsim_model::Position) {
         self.given_a_chip(chip_id).await;
-        self.client
-            .update(
-                ChipId(chip_id),
-                ChipUpdate {
-                    pose: netsim_model::PoseUpdate { position: Some(pos), orientation: None },
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to set chip position");
+        self.when_chip_moves_to(ChipId(chip_id), pos).await;
     }
 
     pub async fn when_uci_session_is_established(
@@ -610,7 +607,7 @@ impl World {
             uci::ShortMacTwoWaySessionInfoNtf::decode(&packet).expect("ranging info notification");
 
         assert_eq!(ntf.two_way_ranging_measurements.len(), 1, "Expected exactly one measurement");
-        let tolerance = (6.0 * (expected_range as f32 / 500.0).max(1.0)).ceil() as u16;
+        let tolerance = (6.0 * (f32::from(expected_range) / 500.0).max(1.0)).ceil() as u16;
         assert!(
             (expected_range.saturating_sub(tolerance)..=expected_range.saturating_add(tolerance))
                 .contains(&ntf.two_way_ranging_measurements[0].distance)

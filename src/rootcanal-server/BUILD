@@ -21,7 +21,10 @@ netsim_rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_name = "rootcanal_server",
     edition = "2024",
+    pedantic_clippy = True,
     test_deps = [
+        "//src/actor-framework",
+        "//src/common",
         "//src/daemon:testing",
     ],
     visibility = ["//src:__subpackages__"],

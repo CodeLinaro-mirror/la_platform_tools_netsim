@@ -71,6 +71,7 @@
 //! - `CrossPlatformStream`: For connecting to a remote endpoint.
 //! - `PacketStream` / `PacketSink`: Traits for reading and writing packets.
 
+mod err;
 pub mod error; // Error types
 mod streams; // High-level connection management
 pub mod transport; // Transport implementations (includes socket)
@@ -89,4 +90,7 @@ pub use transport::dual_fd::{
 pub use transport::{
     CrossPlatformListener, CrossPlatformStream, ListenerConfig, SocketConfig, SocketType,
 };
-pub use types::{BtControllerProperties, Chip, ChipInfo, ChipKind, DeviceInfo, StreamAddress};
+pub use types::{
+    BtControllerProperties, CellularProperties, Chip, ChipInfo, ChipKind, DeviceInfo,
+    StreamAddress, non_empty_trimmed,
+};
