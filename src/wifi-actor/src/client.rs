@@ -52,7 +52,7 @@ impl WifiClient {
             enabled: Some(enabled),
             ..Default::default()
         };
-        self.inner.update(id, patch).await.map(|_| ()).map_err(|e| ClientError::Send(e.to_string()))
+        self.update(id, patch).await.map(|_| ())
     }
 
     pub async fn get_global_stats_proto(
@@ -101,7 +101,7 @@ impl ChipClient for WifiClient {
     }
 
     async fn update(&self, id: ChipId, patch: ChipUpdate) -> Result<Chip, ClientError> {
-        self.inner.update(id, patch).await.map_err(|e| ClientError::Send(e.to_string()))
+        self.inner.update(id, patch).await.map_err(ClientError::from)
     }
 
     async fn delete(&self, id: ChipId) -> Result<(), ClientError> {
