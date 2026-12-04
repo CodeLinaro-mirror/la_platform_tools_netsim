@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
+
 //! # Actor Framework
 //!
 //! This crate provides the foundational building blocks for creating type-safe,
@@ -538,6 +540,7 @@
 mod actor;
 mod client;
 mod context;
+pub(crate) mod err;
 mod error;
 mod lifecycle;
 mod message;

@@ -74,6 +74,25 @@ pub struct DualFdConfig {
     pub devices: Vec<DeviceConfig>,
 }
 
+#[derive(Debug)]
+pub struct DualFdChipEndpoints {
+    pub kind: String,
+    /// Input to the device (netsim writes to it).
+    pub in_fd: OwnedFd,
+    /// Output from the device (netsim reads from it). When `None`, `in_fd` is
+    /// bidirectional; must be `None` when `in_fd` is a listening socket.
+    pub out_fd: Option<OwnedFd>,
+    pub sim_type: Option<i32>,
+    pub sim_profile: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct DualFdDeviceEndpoints {
+    pub name: Option<String>,
+    pub chips: Vec<DualFdChipEndpoints>,
+    pub device_info: Option<DeviceInfo>,
+}
+
 #[cfg(all(not(test), feature = "cuttlefish"))]
 fn claim_fd(fd: i32) -> Result<OwnedFd> {
     take_fd_ownership(fd)
@@ -112,7 +131,11 @@ struct AsyncGenericFd(AsyncFd<OwnedFd>);
 
 impl AsyncGenericFd {
     fn new(fd: OwnedFd) -> Result<Self> {
-        let async_fd = AsyncFd::new(fd).map_err(PacketStreamError::Io)?;
+        // SAFETY: `fd` is an exclusively owned `OwnedFd` moved into `AsyncFd`; `AsyncFd::drop`
+        // deregisters it before `OwnedFd::drop` closes it, and `AsyncGenericFd` never calls
+        // `get_mut()` or `into_inner()`.
+        let async_fd =
+            unsafe { AsyncFd::register(fd) }.map_err(|e| PacketStreamError::Io(e.into()))?;
         Ok(Self(async_fd))
     }
 }
@@ -168,7 +191,8 @@ impl AsyncWrite for AsyncGenericFd {
 }
 
 pub struct DualFdListener {
-    config: DualFdConfig,
+    num_devices: usize,
+    num_chips: usize,
     /// Streams established from pre-existing FDs (e.g., inherited pipes) that
     /// do not need to accept connections dynamically.
     pending_static_streams: VecDeque<StaticStreamEntry>,
@@ -178,58 +202,136 @@ pub struct DualFdListener {
 type StaticStreamEntry = (DeviceInfo, String, Option<i32>, Option<String>, (OwnedFd, OwnedFd));
 type ListeningSocketEntry = (DeviceInfo, String, Option<i32>, Option<String>, AsyncFd<OwnedFd>);
 
+fn resolve_device_info(name: Option<&str>, device_info: Option<DeviceInfo>) -> DeviceInfo {
+    let mut info = device_info.unwrap_or_default();
+    if let Some(name) = name.filter(|_| info.name.is_empty()) {
+        info.name = name.to_string();
+    }
+    if info.id.is_empty() {
+        info.id.clone_from(&info.name);
+    }
+    info
+}
+
 impl DualFdListener {
     pub fn new(config: DualFdConfig) -> Result<Self> {
-        let mut listener =
-            Self { config, pending_static_streams: VecDeque::new(), listening_sockets: Vec::new() };
-        listener.prepare_streams()?;
+        let num_devices = config.devices.len();
+        let num_chips = config.devices.iter().map(|d| d.chips.len()).sum();
+        let mut listener = Self {
+            num_devices,
+            num_chips,
+            pending_static_streams: VecDeque::new(),
+            listening_sockets: Vec::new(),
+        };
+        listener.prepare_streams(&config)?;
         Ok(listener)
     }
 
-    fn prepare_streams(&mut self) -> Result<()> {
+    /// Creates a [`DualFdListener`] from pre-claimed device and chip endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - [`PacketStreamError::InvalidConfig`]: a listening socket specifies
+    ///   `out_fd: Some(_)`, or `AsyncFd::register` fails to register the socket
+    ///   with the Tokio reactor.
+    /// - [`PacketStreamError::Io`]: setting `O_NONBLOCK` on a listening socket
+    ///   fails, or `OwnedFd::try_clone` fails for a bidirectional non-listening
+    ///   `in_fd` when `out_fd` is `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any endpoint is a listening socket and this function is called
+    /// outside an active Tokio runtime.
+    pub fn try_new_with_owned_fds(devices: Vec<DualFdDeviceEndpoints>) -> Result<Self> {
+        let num_devices = devices.len();
+        let num_chips = devices.iter().map(|d| d.chips.len()).sum();
+        let mut listener = Self {
+            num_devices,
+            num_chips,
+            pending_static_streams: VecDeque::new(),
+            listening_sockets: Vec::new(),
+        };
+        for device in devices {
+            let device_info = resolve_device_info(device.name.as_deref(), device.device_info);
+            for chip in device.chips {
+                listener.add_stream_endpoints(
+                    device_info.clone(),
+                    chip.kind,
+                    chip.sim_type,
+                    chip.sim_profile,
+                    chip.in_fd,
+                    chip.out_fd,
+                )?;
+            }
+        }
+        Ok(listener)
+    }
+
+    fn prepare_streams(&mut self, config: &DualFdConfig) -> Result<()> {
         self.pending_static_streams.clear();
         self.listening_sockets.clear();
-        for device in &self.config.devices {
-            let mut device_info = device.device_info.clone().unwrap_or_default();
-            if let Some(name) = device.name.as_ref().filter(|_| device_info.name.is_empty()) {
-                device_info.name.clone_from(name);
-            }
-            if device_info.id.is_empty() {
-                device_info.id.clone_from(&device_info.name);
-            }
-
+        for device in &config.devices {
+            let device_info =
+                resolve_device_info(device.name.as_deref(), device.device_info.clone());
             for chip in &device.chips {
                 let in_fd = claim_fd(chip.fd_in)?;
-
-                if is_listening_socket(&in_fd) {
-                    set_nonblocking(&in_fd)?;
-                    let async_fd = AsyncFd::new(in_fd).map_err(|e| {
-                        PacketStreamError::InvalidConfig(format!(
-                            "Failed to create AsyncFd for listening socket: {e}"
-                        ))
-                    })?;
-                    self.listening_sockets.push((
-                        device_info.clone(),
-                        chip.kind.clone(),
-                        chip.sim_type,
-                        chip.sim_profile.clone(),
-                        async_fd,
-                    ));
+                let out_fd = if is_listening_socket(&in_fd) {
+                    None
                 } else {
-                    let out_fd = match chip.fd_out {
-                        Some(fd) if fd != chip.fd_in => claim_fd(fd)?,
-                        _ => in_fd.try_clone().map_err(PacketStreamError::Io)?,
-                    };
-
-                    self.pending_static_streams.push_back((
-                        device_info.clone(),
-                        chip.kind.clone(),
-                        chip.sim_type,
-                        chip.sim_profile.clone(),
-                        (in_fd, out_fd),
-                    ));
-                }
+                    chip.fd_out.filter(|&fd| fd != chip.fd_in).map(claim_fd).transpose()?
+                };
+                self.add_stream_endpoints(
+                    device_info.clone(),
+                    chip.kind.clone(),
+                    chip.sim_type,
+                    chip.sim_profile.clone(),
+                    in_fd,
+                    out_fd,
+                )?;
             }
+        }
+        Ok(())
+    }
+
+    fn add_stream_endpoints(
+        &mut self,
+        device_info: DeviceInfo,
+        kind: String,
+        sim_type: Option<i32>,
+        sim_profile: Option<String>,
+        in_fd: OwnedFd,
+        out_fd: Option<OwnedFd>,
+    ) -> Result<()> {
+        if is_listening_socket(&in_fd) {
+            if out_fd.is_some() {
+                return Err(PacketStreamError::InvalidConfig(format!(
+                    "Listening socket endpoint for chip {kind} cannot specify out_fd"
+                )));
+            }
+            set_nonblocking(&in_fd)?;
+            // SAFETY: `in_fd` is an exclusively owned `OwnedFd` moved into `AsyncFd`;
+            // `AsyncFd::drop` deregisters it before `OwnedFd::drop` closes it, and
+            // `DualFdListener` never calls `get_mut()` or `into_inner()`.
+            let async_fd = unsafe { AsyncFd::register(in_fd) }.map_err(|e| {
+                PacketStreamError::InvalidConfig(format!(
+                    "Failed to create AsyncFd for listening socket: {e}"
+                ))
+            })?;
+            self.listening_sockets.push((device_info, kind, sim_type, sim_profile, async_fd));
+        } else {
+            let out_fd = match out_fd {
+                Some(fd) => fd,
+                None => in_fd.try_clone().map_err(PacketStreamError::Io)?,
+            };
+
+            self.pending_static_streams.push_back((
+                device_info,
+                kind,
+                sim_type,
+                sim_profile,
+                (in_fd, out_fd),
+            ));
         }
         Ok(())
     }
@@ -382,10 +484,9 @@ impl TransportListener for DualFdListener {
     }
 
     fn local_addr(&self) -> Result<StreamAddress> {
-        let total_chips: usize = self.config.devices.iter().map(|d| d.chips.len()).sum();
         Ok(StreamAddress::Fd {
-            in_fd: i32::try_from(total_chips).unwrap_or(i32::MAX),
-            out_fd: Some(i32::try_from(self.config.devices.len()).unwrap_or(i32::MAX)),
+            in_fd: i32::try_from(self.num_chips).unwrap_or(i32::MAX),
+            out_fd: Some(i32::try_from(self.num_devices).unwrap_or(i32::MAX)),
         })
     }
 
@@ -398,21 +499,134 @@ impl TransportListener for DualFdListener {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read, Write},
+        os::unix::{
+            io::{IntoRawFd, OwnedFd},
+            net::{UnixListener, UnixStream},
+        },
+        path::Path,
+    };
+
+    use nix::unistd::pipe;
+
     use super::*;
+
+    const EXPECTED_CHIP_COUNT: i32 = 2;
+    const EXPECTED_DEVICE_COUNT: i32 = 1;
+
+    struct SocketGuard<'a>(&'a Path);
+
+    impl Drop for SocketGuard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+
+    fn prepare_test_socket(socket_path: &Path) -> UnixListener {
+        match std::fs::remove_file(socket_path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => panic!("failed to remove stale socket {socket_path:?}: {e}"),
+        }
+        UnixListener::bind(socket_path).unwrap()
+    }
+
+    async fn assert_listening_socket_roundtrip(
+        socket_path: std::path::PathBuf,
+        mut listener: DualFdListener,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SERVER_MSG: &[u8] = b"hello from server\n";
+        let client_path = socket_path.clone();
+        let client_task = tokio::spawn(async move {
+            let mut stream = tokio::net::UnixStream::connect(client_path).await.unwrap();
+            stream.write_all(b"hello from client\n").await.unwrap();
+
+            let mut buf = [0u8; SERVER_MSG.len()];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, SERVER_MSG);
+        });
+
+        let (mut stream, mut sink, chip_info, _guid) = listener.accept().await.unwrap();
+        let dev_info = chip_info.device_info.unwrap();
+        assert_eq!(dev_info.name, "cvd-1");
+        assert_eq!(dev_info.kind, "CUTTLEFISH");
+        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
+
+        let bytes = stream.next().await.unwrap().unwrap();
+        assert_eq!(bytes.as_ref(), b"hello from client");
+
+        sink.send(bytes::Bytes::from_static(SERVER_MSG)).await.unwrap();
+
+        client_task.await.unwrap();
+        std::fs::remove_file(&socket_path).unwrap();
+    }
+
+    async fn assert_multi_chip_static_streams_roundtrip(
+        mut listener: DualFdListener,
+        expected_device_name: &str,
+        mut guest_sock: UnixStream,
+        guest_to_host_w: OwnedFd,
+        host_to_guest_r: OwnedFd,
+        expected_sim_type: i32,
+        expected_sim_profile: &str,
+    ) {
+        assert!(matches!(
+            listener.local_addr().unwrap(),
+            StreamAddress::Fd { in_fd, out_fd: Some(out) }
+                if in_fd == EXPECTED_CHIP_COUNT && out == EXPECTED_DEVICE_COUNT
+        ));
+
+        let (mut stream0, mut sink0, chip_info0, _guid) = listener.accept().await.unwrap();
+        assert_eq!(chip_info0.device_info.unwrap().name, expected_device_name);
+        assert_eq!(chip_info0.chip.unwrap().name, "CELLULAR");
+
+        guest_sock.write_all(b"hello from guest 0\n").unwrap();
+
+        let frame0 = stream0.next().await.unwrap().unwrap();
+        assert_eq!(frame0.as_ref(), b"hello from guest 0");
+
+        drop(stream0);
+
+        const SERVER_MSG_0: &[u8] = b"hello from server 0\n";
+        sink0.send(bytes::Bytes::from_static(SERVER_MSG_0)).await.unwrap();
+
+        let mut guest_buf0 = [0u8; SERVER_MSG_0.len()];
+        guest_sock.read_exact(&mut guest_buf0).unwrap();
+        assert_eq!(&guest_buf0, SERVER_MSG_0);
+
+        let (mut stream1, mut sink1, chip_info1, _guid) = listener.accept().await.unwrap();
+        let chip1 = chip_info1.chip.unwrap();
+        assert_eq!(chip1.name, "BLUETOOTH");
+        assert_eq!(chip1.sim_type, Some(expected_sim_type));
+        assert_eq!(chip1.sim_profile.as_deref(), Some(expected_sim_profile));
+
+        const HCI_RESET_CMD: &[u8] = &[1, 0x03, 0x0c, 0x00];
+        nix::unistd::write(&guest_to_host_w, HCI_RESET_CMD).unwrap();
+
+        let frame1 = stream1.next().await.unwrap().unwrap();
+        assert_eq!(frame1.as_ref(), HCI_RESET_CMD);
+
+        const HCI_EVENT: &[u8] = &[4, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00];
+        sink1.send(bytes::Bytes::from_static(HCI_EVENT)).await.unwrap();
+
+        let mut guest_buf1 = [0u8; HCI_EVENT.len()];
+        let mut offset = 0;
+        while offset < guest_buf1.len() {
+            let n = nix::unistd::read(&host_to_guest_r, &mut guest_buf1[offset..]).unwrap();
+            assert!(n > 0, "unexpected EOF on host_to_guest_r");
+            offset += n;
+        }
+        assert_eq!(&guest_buf1, HCI_EVENT);
+    }
 
     #[tokio::test]
     async fn test_dual_fd_listener_listening_socket() {
-        use std::os::unix::{io::IntoRawFd, net::UnixListener};
-
-        use futures::{SinkExt, StreamExt};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let socket_path =
             std::env::temp_dir().join(format!("test_vsock_comm_{}.sock", std::process::id()));
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
-        let std_listener = UnixListener::bind(&socket_path).unwrap();
+        let std_listener = prepare_test_socket(&socket_path);
         let listener_fd = std_listener.into_raw_fd();
 
         let json_config = format!(
@@ -438,40 +652,12 @@ mod tests {
         );
 
         let config: DualFdConfig = serde_json::from_str(&json_config).unwrap();
-        let mut listener = DualFdListener::new(config).unwrap();
-
-        let client_path = socket_path.clone();
-        let client_task = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let mut stream = tokio::net::UnixStream::connect(client_path).await.unwrap();
-            stream.write_all(b"hello from client\n").await.unwrap();
-
-            let mut buf = [0; 18];
-            stream.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"hello from server\n");
-        });
-
-        let (mut stream, mut sink, chip_info, _guid) = listener.accept().await.unwrap();
-        let dev_info = chip_info.device_info.unwrap();
-        assert_eq!(dev_info.name, "cvd-1");
-        assert_eq!(dev_info.kind, "CUTTLEFISH");
-        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
-
-        let bytes = stream.next().await.unwrap().unwrap();
-        assert_eq!(bytes.as_ref(), b"hello from client");
-
-        sink.send(bytes::Bytes::from("hello from server\n")).await.unwrap();
-
-        client_task.await.unwrap();
-        let _ = std::fs::remove_file(&socket_path);
+        let listener = DualFdListener::new(config).unwrap();
+        assert_listening_socket_roundtrip(socket_path, listener).await;
     }
 
     #[tokio::test]
     async fn test_dual_fd_listener_device_info_resolution() {
-        use std::os::unix::io::IntoRawFd;
-
-        use nix::unistd::pipe;
-
         struct TestCase {
             name: &'static str,
             extra_json: &'static str,
@@ -548,8 +734,8 @@ mod tests {
             let (r_fd, w_fd) = pipe().unwrap();
             let json_config = format!(
                 r#"{{"devices": [{{"chips": [{{"kind": "CELLULAR", "fdIn": {}, "fdOut": {}}}], {} }}]}}"#,
-                r_fd.into_raw_fd(),
                 w_fd.into_raw_fd(),
+                r_fd.into_raw_fd(),
                 tc.extra_json
             );
 
@@ -565,5 +751,274 @@ mod tests {
                 tc.name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_dual_fd_listener_multi_chip_static_streams() {
+        const CHIP1_SIM_TYPE: i32 = 1;
+        const CHIP1_SIM_PROFILE: &str = "test-profile-1";
+
+        let (guest_sock, host_sock) = UnixStream::pair().unwrap();
+        let sock_fd = host_sock.into_raw_fd();
+        let (host_to_guest_r, host_to_guest_w) = pipe().unwrap();
+        let (guest_to_host_r, guest_to_host_w) = pipe().unwrap();
+        let json_config = format!(
+            r#"{{
+                "devices": [
+                    {{
+                        "name": "multi-chip-dev",
+                        "chips": [
+                            {{
+                                "kind": "CELLULAR",
+                                "fdIn": {sock_fd},
+                                "fdOut": {sock_fd}
+                            }},
+                            {{
+                                "kind": "BLUETOOTH",
+                                "fdIn": {},
+                                "fdOut": {},
+                                "simType": {CHIP1_SIM_TYPE},
+                                "simProfile": "{CHIP1_SIM_PROFILE}"
+                            }}
+                        ]
+                    }}
+                ]
+            }}"#,
+            host_to_guest_w.into_raw_fd(),
+            guest_to_host_r.into_raw_fd()
+        );
+        let config: DualFdConfig = serde_json::from_str(&json_config).unwrap();
+        let listener = DualFdListener::new(config).unwrap();
+        assert_multi_chip_static_streams_roundtrip(
+            listener,
+            "multi-chip-dev",
+            guest_sock,
+            guest_to_host_w,
+            host_to_guest_r,
+            CHIP1_SIM_TYPE,
+            CHIP1_SIM_PROFILE,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_try_new_with_owned_fds_listening_socket() {
+        let socket_path =
+            std::env::temp_dir().join(format!("test_vsock_owned_{}.sock", std::process::id()));
+        let std_listener = prepare_test_socket(&socket_path);
+        let _socket_guard = SocketGuard(&socket_path);
+        let in_fd = OwnedFd::from(std_listener);
+
+        let endpoints = vec![DualFdDeviceEndpoints {
+            name: None,
+            device_info: Some(DeviceInfo {
+                name: "cvd-1".to_string(),
+                kind: "CUTTLEFISH".to_string(),
+                ..Default::default()
+            }),
+            chips: vec![DualFdChipEndpoints {
+                kind: "CELLULAR".to_string(),
+                in_fd,
+                out_fd: None,
+                sim_type: None,
+                sim_profile: None,
+            }],
+        }];
+
+        let listener = DualFdListener::try_new_with_owned_fds(endpoints).unwrap();
+        assert_listening_socket_roundtrip(socket_path.clone(), listener).await;
+    }
+
+    #[tokio::test]
+    async fn test_try_new_with_owned_fds_rejects_out_fd_for_listening_socket() {
+        let socket_path = std::env::temp_dir()
+            .join(format!("test_vsock_owned_reject_out_fd_{}.sock", std::process::id()));
+        let std_listener = prepare_test_socket(&socket_path);
+        let _socket_guard = SocketGuard(&socket_path);
+        let in_fd = OwnedFd::from(std_listener);
+        let (out_fd, _unused_w) = pipe().unwrap();
+
+        let endpoints = vec![DualFdDeviceEndpoints {
+            name: Some("cvd-reject".to_string()),
+            device_info: None,
+            chips: vec![DualFdChipEndpoints {
+                kind: "CELLULAR".to_string(),
+                in_fd,
+                out_fd: Some(out_fd),
+                sim_type: None,
+                sim_profile: None,
+            }],
+        }];
+
+        let Err(err) = DualFdListener::try_new_with_owned_fds(endpoints) else {
+            panic!("expected InvalidConfig when out_fd is set on listening socket");
+        };
+        assert!(
+            matches!(
+                &err,
+                PacketStreamError::InvalidConfig(msg)
+                    if msg == "Listening socket endpoint for chip CELLULAR cannot specify out_fd"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    async fn accept_owned_device_info(
+        device_name: Option<&str>,
+        device_info: Option<DeviceInfo>,
+    ) -> DeviceInfo {
+        let (r_fd, w_fd) = pipe().unwrap();
+        let endpoints = vec![DualFdDeviceEndpoints {
+            name: device_name.map(str::to_string),
+            device_info,
+            chips: vec![DualFdChipEndpoints {
+                kind: "CELLULAR".to_string(),
+                in_fd: w_fd,
+                out_fd: Some(r_fd),
+                sim_type: None,
+                sim_profile: None,
+            }],
+        }];
+        let mut listener = DualFdListener::try_new_with_owned_fds(endpoints).unwrap();
+        let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
+        chip_info.device_info.unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_try_new_with_owned_fds_device_info_fallback_to_device_name() {
+        let info = accept_owned_device_info(Some("generic-dev"), None).await;
+        assert_eq!(info.name, "generic-dev");
+        assert_eq!(info.id, "generic-dev");
+    }
+
+    #[tokio::test]
+    async fn test_try_new_with_owned_fds_device_info_precedence() {
+        let info = accept_owned_device_info(
+            Some("legacy-dev"),
+            Some(DeviceInfo {
+                name: "primary-dev".into(),
+                kind: "CUTTLEFISH".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(info.name, "primary-dev");
+        assert_eq!(info.id, "primary-dev");
+        assert_eq!(info.kind, "CUTTLEFISH");
+    }
+
+    #[tokio::test]
+    async fn test_try_new_with_owned_fds_device_info_empty_name_fallback() {
+        let info = accept_owned_device_info(
+            Some("legacy-dev"),
+            Some(DeviceInfo { kind: "CUTTLEFISH".into(), ..Default::default() }),
+        )
+        .await;
+        assert_eq!(info.name, "legacy-dev");
+        assert_eq!(info.id, "legacy-dev");
+        assert_eq!(info.kind, "CUTTLEFISH");
+    }
+
+    #[tokio::test]
+    async fn test_try_new_with_owned_fds_multi_device_isolation() {
+        let (r_fd1, w_fd1) = pipe().unwrap();
+        let (r_fd2, w_fd2) = pipe().unwrap();
+        let endpoints = vec![
+            DualFdDeviceEndpoints {
+                name: None,
+                device_info: Some(DeviceInfo {
+                    name: "cvd-1".to_string(),
+                    kind: "CUTTLEFISH".to_string(),
+                    ..Default::default()
+                }),
+                chips: vec![DualFdChipEndpoints {
+                    kind: "CELLULAR".to_string(),
+                    in_fd: w_fd1,
+                    out_fd: Some(r_fd1),
+                    sim_type: None,
+                    sim_profile: None,
+                }],
+            },
+            DualFdDeviceEndpoints {
+                name: None,
+                device_info: Some(DeviceInfo {
+                    name: "cvd-2".to_string(),
+                    kind: "CUTTLEFISH".to_string(),
+                    ..Default::default()
+                }),
+                chips: vec![DualFdChipEndpoints {
+                    kind: "BLUETOOTH".to_string(),
+                    in_fd: w_fd2,
+                    out_fd: Some(r_fd2),
+                    sim_type: None,
+                    sim_profile: None,
+                }],
+            },
+        ];
+        let mut listener = DualFdListener::try_new_with_owned_fds(endpoints).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let StreamAddress::Fd { in_fd, out_fd: Some(num_devices) } = addr else {
+            panic!("unexpected local_addr: {addr:?}");
+        };
+        assert_eq!(in_fd, 2);
+        assert_eq!(num_devices, 2);
+
+        let (_stream1, _sink1, chip_info1, guid1) = listener.accept().await.unwrap();
+        let Some(dev1) = chip_info1.device_info else {
+            panic!("expected device_info for first accepted connection");
+        };
+        assert_eq!(dev1.name, "cvd-1");
+        assert_eq!(dev1.id, "cvd-1");
+        assert_eq!(dev1.kind, "CUTTLEFISH");
+
+        let (_stream2, _sink2, chip_info2, guid2) = listener.accept().await.unwrap();
+        let Some(dev2) = chip_info2.device_info else {
+            panic!("expected device_info for second accepted connection");
+        };
+        assert_eq!(dev2.name, "cvd-2");
+        assert_eq!(dev2.id, "cvd-2");
+        assert_eq!(dev2.kind, "CUTTLEFISH");
+        assert_ne!(guid1, guid2);
+    }
+
+    #[tokio::test]
+    async fn test_try_new_with_owned_fds_multi_chip_static_streams() {
+        const CHIP1_SIM_TYPE: i32 = 2;
+        const CHIP1_SIM_PROFILE: &str = "test-profile-owned";
+
+        let (guest_sock, host_sock) = UnixStream::pair().unwrap();
+        let (host_to_guest_r, host_to_guest_w) = pipe().unwrap();
+        let (guest_to_host_r, guest_to_host_w) = pipe().unwrap();
+        let endpoints = vec![DualFdDeviceEndpoints {
+            name: Some("multi-chip-owned".to_string()),
+            device_info: None,
+            chips: vec![
+                DualFdChipEndpoints {
+                    kind: "CELLULAR".to_string(),
+                    in_fd: OwnedFd::from(host_sock),
+                    out_fd: None,
+                    sim_type: None,
+                    sim_profile: None,
+                },
+                DualFdChipEndpoints {
+                    kind: "BLUETOOTH".to_string(),
+                    in_fd: host_to_guest_w,
+                    out_fd: Some(guest_to_host_r),
+                    sim_type: Some(CHIP1_SIM_TYPE),
+                    sim_profile: Some(CHIP1_SIM_PROFILE.to_string()),
+                },
+            ],
+        }];
+        let listener = DualFdListener::try_new_with_owned_fds(endpoints).unwrap();
+        assert_multi_chip_static_streams_roundtrip(
+            listener,
+            "multi-chip-owned",
+            guest_sock,
+            guest_to_host_w,
+            host_to_guest_r,
+            CHIP1_SIM_TYPE,
+            CHIP1_SIM_PROFILE,
+        )
+        .await;
     }
 }

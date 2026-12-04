@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
+
 mod accessory;
+mod apdu;
+pub mod err;
 mod error;
 mod lifecycle;
 mod nfc_actor;
@@ -20,6 +24,8 @@ mod scene;
 mod service;
 mod stats;
 mod t4at;
+#[cfg(test)]
+mod test_utils;
 
 mod client;
 

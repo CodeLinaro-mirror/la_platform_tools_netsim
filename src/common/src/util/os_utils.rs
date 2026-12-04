@@ -14,15 +14,14 @@
 
 //! # os utility functions
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::os::fd::AsRawFd;
-#[cfg(target_os = "windows")]
-use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use std::os::windows::io::{FromRawHandle, IntoRawHandle};
 use std::{
     env,
-    ffi::{CString, NulError},
     fmt::Write as _,
-    path::PathBuf,
+    fs::File,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
 };
 
 use tracing::warn;
@@ -62,7 +61,10 @@ where
     let mut path = match get_env(DISCOVERY.root_env) {
         Ok(env_p) => PathBuf::from(env_p),
         Err(_) => {
-            warn!("No discovery env for {}, using /tmp", DISCOVERY.root_env);
+            warn!(
+                code = crate::err::Code::DiscoveryEnvMissing as u32,
+                "No discovery env for {}, using /tmp", DISCOVERY.root_env
+            );
             PathBuf::from("/tmp")
         }
     };
@@ -127,50 +129,82 @@ where
     instance_name
 }
 
-/// Redirect Standard Stream
-pub fn redirect_std_stream(instance_name: &str) -> Result<(), NulError> {
-    // Construct File Paths
-    let netsim_temp_dir = netsimd_temp_dir();
-    let stdout_filename =
-        netsim_temp_dir.join(format!("netsim_{instance_name}stdout.log")).into_os_string();
-    let stderr_filename =
-        netsim_temp_dir.join(format!("netsim_{instance_name}stderr.log")).into_os_string();
+/// Redirects the whole process's stdout and stderr to log files in [`netsimd_temp_dir`].
+///
+/// Creates (truncating) `netsim_{instance_name}stdout.log` and
+/// `netsim_{instance_name}stderr.log` and points stdout and stderr at them so
+/// Rust, C, and C++ output all go to the logs. Flushes Rust stdio before
+/// swapping; any buffered C stdio output written beforehand is not flushed.
+///
+/// Safe to call again: each call replaces the previous redirect and closes the
+/// old files. If either file cannot be created, nothing is redirected; a later
+/// failure can leave stdout redirected but not stderr.
+pub fn redirect_std_stream(instance_name: &str) -> io::Result<()> {
+    redirect_std_stream_in(&netsimd_temp_dir(), instance_name)
+}
 
-    // CStrings
-    let stdout_filename_c = CString::new(stdout_filename.as_encoded_bytes())?;
-    let stderr_filename_c = CString::new(stderr_filename.as_encoded_bytes())?;
-    let mode_c = CString::new("w")?;
+fn redirect_std_stream_in(dir: &Path, instance_name: &str) -> io::Result<()> {
+    let stdout_file = File::create(dir.join(format!("netsim_{instance_name}stdout.log")))?;
+    let stderr_file = File::create(dir.join(format!("netsim_{instance_name}stderr.log")))?;
 
-    // Obtain the raw file descriptors for stdout.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let stdout_fd = std::io::stdout().as_raw_fd();
-    #[cfg(target_os = "windows")]
-    let stdout_fd =
-        // SAFETY: This operation allows opening a runtime file descriptor in Windows.
-        // This is necessary to translate the RawHandle as a FileDescriptor to redirect streams.
-        unsafe { libc::open_osfhandle(std::io::stdout().as_raw_handle() as isize, libc::O_RDWR) };
+    // Hold the Rust stdio locks so other threads can't write mid-swap.
+    let mut stdout_lock = io::stdout().lock();
+    let mut stderr_lock = io::stderr().lock();
+    let _ = stdout_lock.flush();
+    let _ = stderr_lock.flush();
 
-    // Obtain the raw file descriptors for stderr.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let stderr_fd = std::io::stderr().as_raw_fd();
-    #[cfg(target_os = "windows")]
-    let stderr_fd =
-        // SAFETY: This operation allows opening a runtime file descriptor in Windows.
-        // This is necessary to translate the RawHandle as a FileDescriptor to redirect streams.
-        unsafe { libc::open_osfhandle(std::io::stderr().as_raw_handle() as isize, libc::O_RDWR) };
+    redirect_stdio(stdout_file, stderr_file)?;
 
-    // SAFETY: These operations allow redirection of stdout and stderr stream to a
-    // file if terminal. Convert the raw file descriptors to FILE pointers using
-    // libc::fdopen. This is necessary because freopen expects a FILE* as its
-    // last argument, not a raw file descriptor. Use freopen to redirect stdout
-    // and stderr to the specified files.
-    unsafe {
-        let stdout_file = libc::fdopen(stdout_fd, mode_c.as_ptr());
-        let stderr_file = libc::fdopen(stderr_fd, mode_c.as_ptr());
-        libc::freopen(stdout_filename_c.as_ptr(), mode_c.as_ptr(), stdout_file);
-        libc::freopen(stderr_filename_c.as_ptr(), mode_c.as_ptr(), stderr_file);
+    drop((stdout_lock, stderr_lock));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn redirect_stdio(stdout_file: File, stderr_file: File) -> io::Result<()> {
+    // try_clone dups with F_DUPFD_CLOEXEC at fd >= 3, so the logs can't alias stdio.
+    let (stdout, stderr) = (stdout_file.try_clone()?, stderr_file.try_clone()?);
+    drop((stdout_file, stderr_file));
+    nix::unistd::dup2_stdout(&stdout)?;
+    nix::unistd::dup2_stderr(&stderr)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn redirect_stdio(stdout_file: File, stderr_file: File) -> io::Result<()> {
+    redirect_stream(stdout_file, StdStream::Stdout)?;
+    redirect_stream(stderr_file, StdStream::Stderr)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum StdStream {
+    Stdout = 1,
+    Stderr = 2,
+}
+
+/// Points stdout or stderr (CRT fd and, via `_dup2`, the Win32 std handle) at `file`.
+#[cfg(windows)]
+fn redirect_stream(file: File, stream: StdStream) -> io::Result<()> {
+    let target_fd = stream as libc::c_int;
+    let raw = file.into_raw_handle();
+    // SAFETY: `raw` is an open handle we own; on success the CRT fd takes ownership.
+    let fd = unsafe { libc::open_osfhandle(raw as libc::intptr_t, libc::O_WRONLY | libc::O_TEXT) };
+    if fd == -1 {
+        // SAFETY: `_open_osfhandle` failed, so `raw` is still open and owned only by us.
+        drop(unsafe { File::from_raw_handle(raw) });
+        return Err(io::Error::other("_open_osfhandle failed"));
     }
-
+    // UCRT `_dup2` updates the Win32 std handles for console apps, so Rust stdio follows.
+    // SAFETY: `fd` is an open CRT fd and `stream` is this process's stdout or stderr fd.
+    let dup_res = unsafe { libc::dup2(fd, target_fd) };
+    if fd != target_fd {
+        // SAFETY: `fd` is owned from `_open_osfhandle` and is not used after this call.
+        let _ = unsafe { libc::close(fd) };
+    }
+    if dup_res != 0 {
+        return Err(io::Error::other("_dup2 failed"));
+    }
     Ok(())
 }
 
@@ -250,5 +284,51 @@ mod tests {
         // hci_port_flag = 0 should fall back to the default
         assert_eq!(get_hci_port(0, 0), DEFAULT_HCI_PORT);
         assert_eq!(get_hci_port(0, 1), DEFAULT_HCI_PORT + 1);
+    }
+
+    #[test]
+    fn test_get_discovery_directory_missing_env_records_error_code() {
+        let (table, _guard) = crate::util::netsim_logger::isolated_error_stats();
+        let actual = get_discovery_directory_with_env(|_key| Err(env::VarError::NotPresent));
+
+        let mut expected = PathBuf::from("/tmp");
+        expected.push(DISCOVERY.subdir);
+        assert_eq!(actual, expected);
+        assert_eq!(table.snapshot(), vec![(crate::err::Code::DiscoveryEnvMissing as u32, 1)]);
+    }
+
+    #[test]
+    fn test_redirect_std_stream() {
+        const DIR_ENV: &str = "NETSIM_REDIRECT_TEST_DIR";
+        const STDOUT_MARKER: &str = "netsim_redirect_stdout_marker";
+        const STDERR_MARKER: &str = "netsim_redirect_stderr_marker";
+
+        if let Some(dir) = env::var_os(DIR_ENV) {
+            redirect_std_stream_in(Path::new(&dir), "test_").expect("redirect_std_stream_in");
+            writeln!(io::stdout(), "{STDOUT_MARKER}").expect("write stdout");
+            writeln!(io::stderr(), "{STDERR_MARKER}").expect("write stderr");
+            io::stdout().flush().expect("flush stdout");
+            io::stderr().flush().expect("flush stderr");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let output = std::process::Command::new(env::current_exe().expect("current_exe"))
+            .args(["--exact", "util::os_utils::tests::test_redirect_std_stream", "--nocapture"])
+            .stdin(std::process::Stdio::null())
+            .env(DIR_ENV, dir.path())
+            .output()
+            .expect("run child test");
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {out}\n{err}");
+        assert!(!out.contains(STDOUT_MARKER), "stdout leaked: {out}");
+        assert!(!err.contains(STDERR_MARKER), "stderr leaked: {err}");
+        let stdout_log = std::fs::read_to_string(dir.path().join("netsim_test_stdout.log"))
+            .expect("read stdout log");
+        let stderr_log = std::fs::read_to_string(dir.path().join("netsim_test_stderr.log"))
+            .expect("read stderr log");
+        assert!(stdout_log.contains(STDOUT_MARKER), "missing stdout marker: {stdout_log}");
+        assert!(stderr_log.contains(STDERR_MARKER), "missing stderr marker: {stderr_log}");
     }
 }

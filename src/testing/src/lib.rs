@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
+
 #[cfg(feature = "testing")]
 mod logger;
 #[cfg(feature = "testing")]
@@ -20,4 +22,4 @@ pub use logger::setup;
 #[cfg(feature = "testing")]
 mod mocks;
 #[cfg(feature = "testing")]
-pub use mocks::{mock_sink, mock_stream};
+pub use mocks::{DisconnectedSink, PinnedSink, mock_broken_sink, mock_sink, mock_stream};

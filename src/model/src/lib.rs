@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
+
 //! A shared, dependency-free crate that defines the shared data structures
 //! and command enums for the netsim control plane.
 
@@ -58,6 +60,7 @@ pub(crate) mod chip_error;
 pub(crate) mod client_error;
 pub(crate) mod device;
 pub(crate) mod device_error;
+pub(crate) mod err;
 pub(crate) mod ethernet;
 pub(crate) mod initial_info;
 pub(crate) mod link;
@@ -126,8 +129,8 @@ pub use crate::{
     ethernet::{Ethernet, EthernetCreate, EthernetUpdate},
     nfc::{
         DEFAULT_NFC_TAG_UID_PREFIX, MAX_T2T_NDEF_MESSAGE_BYTES, MAX_T2T_USER_MEMORY_BYTES,
-        MAX_T4AT_NDEF_FILE_CAPACITY, MAX_T4AT_NDEF_MESSAGE_BYTES, Nfc, NfcCreate, NfcTag,
-        NfcTagCreate, NfcTagError, NfcTagId, NfcTagProtocol, NfcTagUpdate, NfcUpdate,
+        MAX_T4AT_NDEF_FILE_CAPACITY, MAX_T4AT_NDEF_MESSAGE_BYTES, Nfc, NfcCreate, NfcFaultTrigger,
+        NfcTag, NfcTagCreate, NfcTagError, NfcTagId, NfcTagProtocol, NfcTagUpdate, NfcUpdate,
         decode_ndef_hex, decode_ndef_payload_text, encode_hex_lower, encode_ndef_text_record,
         encode_ndef_uri_record, normalize_uid_hex,
     },

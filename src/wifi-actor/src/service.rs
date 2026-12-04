@@ -64,7 +64,8 @@ impl ActorService for WifiActor {
                 let mut sink = sink;
                 while let Some(packet) = rx.recv().await {
                     if sink.send(packet).await.is_err() {
-                        break;
+                        // Skip sink.close(): SinkMapErr panics if polled again after a send error.
+                        return sink_id;
                     }
                 }
                 let _ = sink.close().await;
@@ -172,6 +173,10 @@ impl ActorService for WifiActor {
             WifiReq::GetGlobalStats => {
                 let stats = self.medium.wifi_stats.to_proto();
                 Ok(WifiResponse::GlobalStats(Box::new(stats)))
+            }
+            #[cfg(any(test, feature = "testing"))]
+            WifiReq::IsHostMdnsForwardingEnabled => {
+                Ok(WifiResponse::HostMdnsForwardingEnabled(self.forward_host_mdns))
             }
             WifiReq::Reset { id } => {
                 self.medium.reset(id.0);
