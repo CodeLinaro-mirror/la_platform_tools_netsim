@@ -929,7 +929,9 @@ fn wrap_dhcp_packet(dhcp_packet: &DhcpPacket, guest_mac: MacAddr) -> Bytes {
 
 #[test]
 fn test_save_restore_integration() {
-    let config = Config::default();
+    let mut config = Config::default();
+    config.dns_servers = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let expected_dns_dest: SocketAddr = "127.0.0.1:53".parse().unwrap();
     let mut slirp_a = Slirp::new(config.clone());
 
     // 1. Populate DHCP State (Lease)
@@ -1058,7 +1060,12 @@ fn test_save_restore_integration() {
         slirp_a.handle_request(SlirpRequest::Packet(Bytes::copy_from_slice(&eth_dns)));
     assert_eq!(responses_dns.len(), 2, "Should return EstablishConnection and WriteToConnection");
     let udp_conn_id = match &responses_dns[0] {
-        SlirpResponse::EstablishConnection(id, _) => *id,
+        SlirpResponse::EstablishConnection(id, ConnectionArgs::Udp(args)) => {
+            assert_eq!(args.destination, expected_dns_dest);
+            assert_eq!(args.guest_ip, IpAddr::V4(config.guest_ipv4));
+            assert_eq!(args.guest_port, 12345);
+            *id
+        }
         _ => panic!("Expected EstablishConnection"),
     };
 
@@ -1117,7 +1124,7 @@ fn test_save_restore_integration() {
             SlirpResponse::EstablishConnection(id, ConnectionArgs::Udp(args)) => {
                 has_udp = true;
                 assert_eq!(id, udp_conn_id);
-                assert_eq!(args.destination, "8.8.8.8:53".parse().unwrap());
+                assert_eq!(args.destination, expected_dns_dest);
                 assert_eq!(args.guest_ip, IpAddr::V4(config.guest_ipv4));
                 assert_eq!(args.guest_port, 12345);
             }
@@ -1221,6 +1228,22 @@ fn test_save_restore_integration() {
     let (udp_header_reply, udp_payload_reply) = UdpHeader::parse(ip_payload_reply).unwrap();
     assert_eq!(udp_header_reply.source_port.get(), 53);
     assert_eq!(udp_payload_reply, dns_reply);
+
+    // D. Verify guest->gateway:53 uplink on the restored UDP flow
+    let post_restore_dns_responses =
+        slirp_b.handle_request(SlirpRequest::Packet(Bytes::copy_from_slice(&eth_dns)));
+    assert_eq!(
+        post_restore_dns_responses.len(),
+        1,
+        "Should return exactly one response forwarding guest DNS to host"
+    );
+    match &post_restore_dns_responses[0] {
+        SlirpResponse::WriteToConnection(id, data) => {
+            assert_eq!(*id, udp_conn_id);
+            assert_eq!(&data[..], dns_query);
+        }
+        other => panic!("Expected WriteToConnection, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1525,7 +1548,7 @@ fn test_ndp_router_solicitation_unicast_source() {
 
     let (ipv6_header_reply, ipv6_payload) = Ipv6Header::ref_from_prefix(rest).unwrap();
     assert_eq!(ipv6_header_reply.next_header, IP_P_ICMPV6);
-    assert_eq!(Ipv6Addr::from(ipv6_header_reply.source_addr), config.host_ipv6);
+    assert_eq!(Ipv6Addr::from(ipv6_header_reply.source_addr), crate::ndp::GATEWAY_LINK_LOCAL_IPV6);
     assert_eq!(Ipv6Addr::from(ipv6_header_reply.dest_addr), GUEST_LINK_LOCAL_IPV6);
     assert_eq!(usize::from(ipv6_header_reply.payload_length.get()), ipv6_payload.len());
 
@@ -1563,7 +1586,11 @@ fn test_ndp_router_solicitation_unicast_source() {
     assert!(rest.is_empty());
 
     assert_eq!(
-        netsim_packets::icmpv6_checksum(ipv6_payload, config.host_ipv6, GUEST_LINK_LOCAL_IPV6),
+        netsim_packets::icmpv6_checksum(
+            ipv6_payload,
+            crate::ndp::GATEWAY_LINK_LOCAL_IPV6,
+            GUEST_LINK_LOCAL_IPV6
+        ),
         0
     );
 }
@@ -1596,7 +1623,10 @@ fn test_ndp_router_solicitation_unspecified_source() {
     let (ipv6_header_reply_unspec, _) = Ipv6Header::ref_from_prefix(rest).unwrap();
     assert_eq!(ipv6_header_reply_unspec.next_header, IP_P_ICMPV6);
     assert_eq!(ipv6_header_reply_unspec.hop_limit, netsim_packets::NDP_HOP_LIMIT);
-    assert_eq!(Ipv6Addr::from(ipv6_header_reply_unspec.source_addr), config.host_ipv6);
+    assert_eq!(
+        Ipv6Addr::from(ipv6_header_reply_unspec.source_addr),
+        crate::ndp::GATEWAY_LINK_LOCAL_IPV6
+    );
     assert_eq!(
         Ipv6Addr::from(ipv6_header_reply_unspec.dest_addr),
         crate::ndp::ALL_NODES_MULTICAST_V6
@@ -1655,7 +1685,7 @@ fn test_ndp_periodic_router_advertisement() {
     assert_eq!(ipv6_header_reply.next_header, IP_P_ICMPV6);
     assert_eq!(ipv6_header_reply.hop_limit, netsim_packets::NDP_HOP_LIMIT);
     assert_eq!(usize::from(ipv6_header_reply.payload_length.get()), ipv6_payload.len());
-    assert_eq!(Ipv6Addr::from(ipv6_header_reply.source_addr), config.host_ipv6);
+    assert_eq!(Ipv6Addr::from(ipv6_header_reply.source_addr), crate::ndp::GATEWAY_LINK_LOCAL_IPV6);
     assert_eq!(Ipv6Addr::from(ipv6_header_reply.dest_addr), crate::ndp::ALL_NODES_MULTICAST_V6);
 
     let (icmpv6_header_reply, rest) = Icmpv6Header::ref_from_prefix(ipv6_payload).unwrap();
@@ -1678,7 +1708,7 @@ fn test_ndp_periodic_router_advertisement() {
     assert_eq!(
         netsim_packets::icmpv6_checksum(
             ipv6_payload,
-            config.host_ipv6,
+            crate::ndp::GATEWAY_LINK_LOCAL_IPV6,
             crate::ndp::ALL_NODES_MULTICAST_V6
         ),
         0

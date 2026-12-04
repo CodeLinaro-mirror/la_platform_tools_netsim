@@ -16,7 +16,7 @@ use bytes::Bytes;
 use netsim_packets::FrameDirection;
 use tracing::info;
 
-use crate::world::World;
+use crate::world::{World, recv_next_tx_info_ack};
 
 // ============================================================================
 // Feature: Wi-Fi Direct (Peer-to-Peer)
@@ -51,6 +51,64 @@ async fn test_broadcast_flow_real() {
 
     world.when_chip_transmits_broadcast(0, "Broadcast Message").await;
     world.then_chip_receives_payload(1, "Broadcast Message").await;
+}
+
+// Scenario: A Station registered with multiple virtual MACs on the same channel receives a single
+//   copy of a broadcast frame (medium/tx.rs:66-73, related to b/525133105)
+// Given a Wifi Medium with a Sender chip and a Receiver chip registered across 3 virtual MACs
+//   sharing the same hwsim_addr on channel 2412
+// When the Sender transmits a broadcast frame
+// Then the Receiver receives a single deduplicated copy (1 copy, not 3) and no further duplicates
+#[tokio::test]
+async fn test_virtual_mac_broadcast_deduplication() {
+    // Given: A Sender chip and a Receiver chip registered across 3 virtual MACs
+    // sharing the same hwsim_addr on channel 2412.
+    let mut world = World::new().await;
+    let _sender = world.given_a_chip(1).await;
+    let _receiver = world.given_a_chip(2).await;
+
+    world
+        .given_chip_registers_virtual_macs(
+            1,
+            0,
+            &[
+                ([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02], 2412),
+                ([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x03], 2412),
+            ],
+        )
+        .await;
+
+    // When: Sender transmits a single broadcast frame.
+    world.when_chip_transmits_broadcast(0, "SingleBroadcastCopy").await;
+
+    // Then: Receiver receives a single copy (1 copy, not 3) and no further duplicates.
+    world.then_chip_receives_payload(1, "SingleBroadcastCopy").await;
+    world.then_chip_receives_nothing_within(1, 250).await;
+}
+
+// Scenario: A Station registered on multiple channels receives a single copy of a broadcast frame
+//   deduplicated by client_id / hwsim_addr (medium/tx.rs:66-73, b/525133105)
+// Given a Wifi Medium with a Sender chip and a Receiver chip registered on channels 2412 and 5180
+// When the Sender transmits a broadcast frame
+// Then the Receiver receives a single copy (1 copy, not 2) and no further duplicates
+#[tokio::test]
+#[ignore = "b/525133105: resolve_targets dedups by (hwsim_addr, freq)"]
+async fn test_multichannel_broadcast_deduplication_by_client_id() {
+    // Given: A Sender chip and a Receiver chip registered on both 2412 MHz and 5180 MHz.
+    let mut world = World::new().await;
+    let _sender = world.given_a_chip(1).await;
+    let _receiver = world.given_a_chip(2).await;
+
+    world
+        .given_chip_registers_virtual_macs(1, 0, &[([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x04], 5180)])
+        .await;
+
+    // When: Sender transmits a single broadcast frame.
+    world.when_chip_transmits_broadcast(0, "SingleMultiChannelBroadcast").await;
+
+    // Then: Receiver should receive a single copy across all channels, not duplicates.
+    world.then_chip_receives_payload(1, "SingleMultiChannelBroadcast").await;
+    world.then_chip_receives_nothing_within(1, 250).await;
 }
 
 // ============================================================================
@@ -788,29 +846,6 @@ async fn test_secure_network_dhcp_broadcast() {
     }
 }
 
-async fn recv_next_tx_info_ack(chip: &mut crate::world::ChipChannels) -> bool {
-    const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
-    let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
-    tokio::pin!(timeout);
-
-    loop {
-        tokio::select! {
-            Some(bytes) = chip.stream_rx.recv() => {
-                if let Ok(hwsim_msg) = netsim_packets::HwsimMsg::decode_full(&bytes)
-                    && hwsim_msg.hwsim_hdr.hwsim_cmd == netsim_packets::HwsimCmd::TxInfoFrame
-                    && let Ok(attrs) = netsim_packets::HwsimAttrSet::parse(&hwsim_msg.attributes)
-                    && let Some(flags) = attrs.flags
-                {
-                    return (flags & HWSIM_TX_STAT_ACK) != 0;
-                }
-            }
-            _ = &mut timeout => {
-                panic!("Timeout waiting for TxInfoFrame on chip {}", chip.id);
-            }
-        }
-    }
-}
-
 #[tokio::test]
 async fn test_hwsim_tx_stat_ack_conditional() {
     let mut world = World::new().await;
@@ -863,6 +898,34 @@ async fn test_hwsim_tx_stat_ack_conditional() {
         !recv_next_tx_info_ack(&mut world.chips[0]).await,
         "Expected no ACK when peer is disabled"
     );
+}
+
+/// Scenario: An in-flight unicast frame transmitted after AP deletion receives a
+/// TX NACK and does not increment wifi_stats.other_errors.
+///
+/// Given a single-station topology connected to an AP
+/// And baseline global stats have been captured
+/// And chip RX queue has been drained
+/// When the AP is deleted
+/// And the chip transmits data addressed to the deleted AP
+/// Then the chip receives a TX NACK
+/// And wifi_stats.other_errors is not incremented
+#[tokio::test]
+async fn test_ap_deletion_undelivered_unicast_tx_nack_no_other_errors() {
+    // Given
+    let mut world = World::new().await;
+    let ap_id = world.given_an_ap().await;
+    let _chip = world.given_a_chip(1).await;
+    world.when_global_stats_are_captured().await;
+    world.when_chip_rx_is_drained(0).await;
+
+    // When
+    world.when_ap_is_deleted(ap_id).await;
+    world.when_chip_transmits_data_to_slirp(0).await;
+
+    // Then
+    world.then_chip_receives_tx_nack(0).await;
+    world.then_other_errors_increased_by(0).await;
 }
 
 #[tokio::test]
@@ -1242,4 +1305,56 @@ async fn test_p2p_data_frame_with_ftm_bytes_not_intercepted() {
 
     // Then: Receiver receives the DataSubType::QosCfAck frame instead of being intercepted/dropped
     world.then_chip_receives_data_subtype(1, netsim_packets::DataSubType::QosCfAck).await;
+}
+
+// ============================================================================
+// Feature: WPA2/WPA3 Infrastructure Management Frames
+// ============================================================================
+
+/// Scenario: Beacons broadcast from a secure AP remain plaintext even after
+/// association installs a group temporal key.
+#[tokio::test]
+async fn test_secure_ap_beacons_remain_plaintext() {
+    // Given
+    let mut world = World::new().await;
+    world.given_a_secure_ap().await;
+    let _chip = world.given_a_chip(1).await;
+
+    // When
+    world.when_chip_transmits_mgmt_to_ap(0).await;
+    world.then_chip_receives_assoc_response(0).await;
+
+    // Then
+    world
+        .then_chip_receives_plaintext_mgmt_with_ssid(
+            0,
+            netsim_packets::management_subtype::BEACON,
+            b"TestAP",
+        )
+        .await;
+}
+
+/// Scenario: Probe Responses unicast from a secure AP to an associated station
+/// remain plaintext even when a pairwise temporal key session exists.
+#[tokio::test]
+async fn test_secure_ap_probe_responses_remain_plaintext() {
+    // Given
+    let mut world = World::new().await;
+    world.given_a_secure_ap().await;
+    let _chip = world.given_a_chip(1).await;
+
+    // When
+    world.when_chip_transmits_mgmt_to_ap(0).await;
+    world.then_chip_receives_assoc_response(0).await;
+    world.when_chip_installs_ptk_session(0);
+    world.when_chip_transmits_probe_request(0).await;
+
+    // Then
+    world
+        .then_chip_receives_plaintext_mgmt_with_ssid(
+            0,
+            netsim_packets::management_subtype::PROBE_RESPONSE,
+            b"TestAP",
+        )
+        .await;
 }

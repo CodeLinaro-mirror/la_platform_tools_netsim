@@ -1809,6 +1809,81 @@ impl World {
         *self.last_error.lock().unwrap() = res.err();
     }
 
+    /// BDD Step: When I patch a named chip with kind filter and manufacturer.
+    pub async fn when_patch_named_chip_kind_manufacturer(
+        &self,
+        device_id: DeviceId,
+        chip_name: &str,
+        kind: ChipKind,
+        manufacturer: &str,
+    ) {
+        self.when_update_device_chip(
+            device_id,
+            ChipUpdate {
+                name: Some(chip_name.to_string()),
+                kind: Some(kind),
+                manufacturer: Some(manufacturer.to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    /// BDD Step: When I patch a chip by kind selector and manufacturer.
+    pub async fn when_patch_chip_by_kind_manufacturer(
+        &self,
+        device_id: DeviceId,
+        kind: ChipKind,
+        manufacturer: &str,
+    ) {
+        self.when_update_device_chip(
+            device_id,
+            ChipUpdate {
+                kind: Some(kind),
+                manufacturer: Some(manufacturer.to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    /// BDD Step: When I try to patch a chip by kind selector.
+    pub async fn when_try_patch_chip_by_kind(&self, device_id: DeviceId, kind: ChipKind) {
+        self.when_try_update_device_chip(
+            device_id,
+            ChipUpdate { kind: Some(kind), ..Default::default() },
+        )
+        .await;
+    }
+
+    /// BDD Step: When I try to patch a chip by ID and explicit kind selector.
+    pub async fn when_try_patch_chip_by_id_and_kind(
+        &self,
+        device_id: DeviceId,
+        chip_id: ChipId,
+        kind: ChipKind,
+    ) {
+        self.when_try_update_device_chip(
+            device_id,
+            ChipUpdate { id: Some(chip_id), kind: Some(kind), ..Default::default() },
+        )
+        .await;
+    }
+
+    /// BDD Step: When I try to patch a chip with conflicting kind selector and variant.
+    pub async fn when_try_patch_chip_with_conflicting_kind_and_variant(
+        &self,
+        device_id: DeviceId,
+        kind: ChipKind,
+        variant: ChipVariantUpdate,
+    ) {
+        self.when_try_update_device_chip(
+            device_id,
+            ChipUpdate { kind: Some(kind), variant: Some(variant), ..Default::default() },
+        )
+        .await;
+    }
+
     /// BDD Step: When I patch device pose and chip.
     pub async fn when_patch_device_pose_and_chip(
         &self,
@@ -2042,5 +2117,49 @@ impl World {
         let device = self.client.get(device_id).await.unwrap().unwrap();
         let chip = device.chips.iter().find(|c| c.id == chip_id.0).unwrap();
         assert_eq!(chip.name, expected_name);
+    }
+
+    /// BDD Step: When I acquire a keepalive lease.
+    pub async fn when_acquire_keepalive(&self) -> u64 {
+        self.client.acquire_keepalive().await.unwrap()
+    }
+
+    /// BDD Step: When I release a keepalive lease.
+    pub async fn when_release_keepalive(&self, id: u64) {
+        self.client.release_keepalive(id).await.unwrap()
+    }
+
+    /// BDD Step: Given a running DeviceActor configured with startup and idle timeouts.
+    pub async fn given_actor_with_timeouts(
+        startup_timeout: Option<std::time::Duration>,
+        idle_timeout: Option<std::time::Duration>,
+    ) -> Self {
+        let chip_clients = Self::create_default_chip_clients();
+        let link_client = Self::create_default_link_client();
+        Self::with_clients_and_timeout(
+            chip_clients,
+            link_client,
+            startup_timeout,
+            idle_timeout,
+            None,
+        )
+        .await
+    }
+
+    /// BDD Step: Then the actor remains alive after waiting for `duration`.
+    pub async fn then_actor_should_remain_alive_for(&self, duration: std::time::Duration) {
+        tokio::time::sleep(duration).await;
+        assert!(
+            !self.is_actor_finished(),
+            "Server should remain alive, but actor finished prematurely"
+        );
+    }
+
+    /// BDD Step: Then acquiring a new keepalive lease fails (e.g. after shutdown).
+    pub async fn then_acquire_keepalive_fails(&self) {
+        assert!(
+            self.client.acquire_keepalive().await.is_err(),
+            "New keepalive acquire must fail after shutdown"
+        );
     }
 }

@@ -30,6 +30,7 @@ use crate::{
     constants::{DEFAULT_FALLBACK_MSISDN, DEFAULT_MSISDN_PREFIX},
     metrics::{Metrics, MetricsSnapshot},
     modem::{ModemEffect, ModemEvent, ModemImpl},
+    modem_network::ModemOptions,
     network_service::RegistrationType,
     profiles::get_builtin_profile,
     time::{Clock, SystemClock},
@@ -254,6 +255,34 @@ impl ModemNetworkSimulator {
         self.apply_to_modem(id, |modem| modem.set_operator(operator))
     }
 
+    /// Updates the host radio state of a modem instance.
+    pub fn set_host_radio_enabled(
+        &mut self,
+        chip_id: ModemId,
+        enabled: bool,
+    ) -> Result<Vec<NetworkEvent>, ModemError> {
+        let modem = self.modems.get_mut(&chip_id).ok_or(ModemError::UnknownModemId(chip_id))?;
+        if !enabled {
+            self.incoming_sms.remove(&chip_id);
+        }
+        let effects = modem.set_host_radio_enabled(enabled);
+        let pairs = effects.into_iter().map(|e| (chip_id, e)).collect();
+        Ok(self.process_effects(pairs))
+    }
+
+    /// Resets a modem instance to its initial runtime state.
+    pub fn reset_modem(&mut self, chip_id: ModemId) -> Result<Vec<NetworkEvent>, ModemError> {
+        let modem = self.modems.get_mut(&chip_id).ok_or(ModemError::UnknownModemId(chip_id))?;
+        self.incoming_sms.remove(&chip_id);
+        for queue in self.incoming_sms.values_mut() {
+            queue.remove_sender(chip_id);
+        }
+        self.event_queue.retain(|e| e.0.modem_id != chip_id);
+        let effects = modem.reset();
+        let pairs = effects.into_iter().map(|e| (chip_id, e)).collect();
+        Ok(self.process_effects(pairs))
+    }
+
     /// Creates a new modem instance.
     pub fn new_modem(
         &mut self,
@@ -264,16 +293,36 @@ impl ModemNetworkSimulator {
         quirks: Quirks,
         network_configs: Vec<CellNetworkConfig>,
     ) -> Result<(), ModemError> {
-        let profile = match sim_profile {
-            Some(xml) => crate::xml_profile::parse_xml_profile(&xml).map_err(|e| {
+        self.new_modem_with_options(
+            id,
+            sink,
+            ModemOptions {
+                sim_type,
+                sim_profile,
+                timezone_override: None,
+                quirks,
+                network_configs,
+            },
+        )
+    }
+
+    /// Creates a new modem instance with the given [`ModemOptions`].
+    pub fn new_modem_with_options(
+        &mut self,
+        id: ModemId,
+        sink: ModemSink,
+        options: ModemOptions,
+    ) -> Result<(), ModemError> {
+        let profile = match &options.sim_profile {
+            Some(xml) => crate::xml_profile::parse_xml_profile(xml).map_err(|e| {
                 ModemError::InvalidConfig(format!("Failed to parse SIM profile XML: {e}"))
             })?,
             None => {
-                let numeric_type = match sim_type {
+                let numeric_type = match options.sim_type {
                     Some(0) => crate::profiles::SIM_TYPE_DEFAULT,
                     Some(t) => t,
                     None => {
-                        if quirks.is_cuttlefish {
+                        if options.quirks.is_cuttlefish {
                             crate::profiles::SIM_TYPE_TEL_ALASKA
                         } else {
                             crate::profiles::SIM_TYPE_DEFAULT
@@ -286,7 +335,7 @@ impl ModemNetworkSimulator {
             }
         };
 
-        self.new_modem_with_profile(id, sink, Some(profile), sim_type, quirks, network_configs)
+        self.new_modem_internal(id, sink, Some(profile), options)
     }
 
     /// Creates a new modem instance with a specific SIM profile.
@@ -299,6 +348,23 @@ impl ModemNetworkSimulator {
         quirks: Quirks,
         network_configs: Vec<CellNetworkConfig>,
     ) -> Result<(), ModemError> {
+        self.new_modem_internal(
+            id,
+            sink,
+            profile,
+            ModemOptions { sim_type, quirks, network_configs, ..Default::default() },
+        )
+    }
+
+    fn new_modem_internal(
+        &mut self,
+        id: ModemId,
+        sink: ModemSink,
+        profile: Option<SimProfile>,
+        options: ModemOptions,
+    ) -> Result<(), ModemError> {
+        let ModemOptions { sim_type, sim_profile: _, timezone_override, quirks, network_configs } =
+            options;
         if self.modems.contains_key(&id) {
             return Err(ModemError::DuplicateModemId(id));
         }
@@ -325,7 +391,21 @@ impl ModemNetworkSimulator {
                 })?
             }
         };
-        let mut modem = ModemImpl::new(id, profile, quirks, self.clock.clone(), network_configs);
+        let clock = match timezone_override {
+            Some(ref tz_name) if !tz_name.is_empty() => match jiff::tz::TimeZone::get(tz_name) {
+                Ok(tz) => {
+                    Arc::new(crate::time::ZonedClock::new(self.clock.clone(), tz)) as Arc<dyn Clock>
+                }
+                Err(err) => {
+                    warn!(
+                        "Invalid timezone '{tz_name}' for modem {id}: {err}, using default clock"
+                    );
+                    self.clock.clone()
+                }
+            },
+            _ => self.clock.clone(),
+        };
+        let mut modem = ModemImpl::new(id, profile, quirks, clock, network_configs);
         // Override the default dummy number with a unique generated one to prevent
         // conflicts when launching multiple default emulators. Custom profiles are
         // preserved.
@@ -338,7 +418,7 @@ impl ModemNetworkSimulator {
             modem.set_phone_number(target_msisdn);
         }
         if let Some(t) = sim_type {
-            modem.set_sim_status(t > 0);
+            modem.set_initial_sim_present(t > 0);
         }
         self.modems.insert(id, modem);
         self.sinks.insert(id, sink);
@@ -624,7 +704,9 @@ impl ModemNetworkSimulator {
                     Some(id)
                 };
 
-                if let Some(peer_id) = peer_id {
+                if let Some(peer_id) = peer_id
+                    && self.modems.get(&peer_id).is_some_and(ModemImpl::can_terminate_sms)
+                {
                     let tpdu_len = crate::pdu::calculate_tpdu_len(&pdu);
                     let peer_is_goldfish_37 = self
                         .modems
@@ -657,7 +739,12 @@ impl ModemNetworkSimulator {
                     let queue = entry.get_mut();
                     if let Some(ack_sms) = queue.acknowledge() {
                         if let Some(pending) = ack_sms.status_report {
-                            if ack.is_success() {
+                            if ack.is_success()
+                                && self
+                                    .modems
+                                    .get(&pending.sender_id)
+                                    .is_some_and(ModemImpl::can_terminate_sms)
+                            {
                                 let report_pdu = pending.report.to_pdu_hex(&self.clock.now_zoned());
                                 let report_tpdu_len =
                                     crate::pdu::calculate_tpdu_len(report_pdu.as_bytes());
@@ -670,7 +757,7 @@ impl ModemNetworkSimulator {
                                 ));
                             } else {
                                 debug!(
-                                    "Incoming SMS negatively acknowledged by modem {id}, dropping status report"
+                                    "Incoming SMS negatively acknowledged or sender unreachable for modem {id}, dropping status report"
                                 );
                             }
                         }
@@ -1240,6 +1327,11 @@ mod tests {
         let info = interface.get_modem_info(chip_id).unwrap();
         assert!(info.ringing);
 
+        let res = interface.reset_modem(chip_id);
+        assert!(res.is_ok());
+        let info = interface.get_modem_info(chip_id).unwrap();
+        assert!(!info.ringing);
+
         let res = interface.on_timer(chip_id);
         assert!(res.is_ok());
 
@@ -1321,6 +1413,59 @@ mod tests {
         assert!(ack_sms.status_report.is_none());
         assert_eq!(ack_sms.next_cmt_response, None);
         assert!(queue.is_empty());
+    }
+
+    /// Scenario: `reset_modem` purges pending timers for that modem and drops peer SMS status reports
+    #[test]
+    fn test_reset_modem_purges_stale_timers_and_peer_sms_status_reports() {
+        const CHIP_1: ModemId = 1;
+        const CHIP_2: ModemId = 2;
+        const ATTACH_DELAY: Duration = Duration::from_millis(10);
+        const STALE_TIMER_DELAY: Duration = Duration::from_millis(50);
+
+        // Given two modems with scheduled timers and an active peer SMS status report back to CHIP_1
+        let clock = Arc::new(MockClock::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut simulator = ModemNetworkSimulator::new_with_clock(clock.clone(), tx);
+
+        let (mut handler1, sink1) = MockModemHandler::new(false);
+        let (mut handler2, sink2) = MockModemHandler::new(false);
+        simulator.new_modem(CHIP_1, sink1, None, None, Quirks::default(), Vec::new()).unwrap();
+        simulator.new_modem(CHIP_2, sink2, None, None, Quirks::default(), Vec::new()).unwrap();
+
+        simulator.schedule_event(CHIP_1, STALE_TIMER_DELAY, ModemEvent::TestEvent);
+        simulator.schedule_event(CHIP_2, STALE_TIMER_DELAY, ModemEvent::TestEvent);
+
+        let dummy_report = crate::pdu::StatusReport {
+            message_reference: 1,
+            recipient_address: vec![0x0B, 0x91, 0x51, 0x55, 0x25, 0x51, 0x55, 0xF4],
+            scts_bcd: [0x26, 0x06, 0x15, 0x19, 0x30, 0x45, 0x00],
+        };
+        let queue = simulator.incoming_sms.entry(CHIP_2).or_default();
+        queue.enqueue(
+            b"+CMT: 1\r\n...".to_vec(),
+            Some(PendingStatusReport { sender_id: CHIP_1, report: dummy_report }),
+        );
+
+        // When CHIP_1 is reset and the clock advances past both the attach delay and the 50ms timer
+        simulator.reset_modem(CHIP_1).unwrap();
+
+        assert_eq!(
+            simulator.incoming_sms.get(&CHIP_2).unwrap().link_state,
+            IncomingSmsLinkState::Active(None)
+        );
+
+        clock.advance(ATTACH_DELAY);
+        let _ = simulator.tick();
+        let attach_csq = handler1.wait_for_response();
+        assert!(String::from_utf8_lossy(&attach_csq).starts_with("+CSQ:"));
+
+        clock.advance(STALE_TIMER_DELAY - ATTACH_DELAY);
+        let _ = simulator.tick();
+
+        // Then CHIP_1's pre-reset timer does not fire while CHIP_2's timer fires normally
+        assert_eq!(handler1.try_get_response(), None);
+        assert_eq!(handler2.wait_for_response(), b"TEST_EVENT_FIRED\r\n");
     }
 
     #[test]
@@ -1434,5 +1579,25 @@ mod tests {
 
         let meta = simulator.get_sim_metadata(chip_id).unwrap();
         assert_eq!(meta.home_plmn.as_ref().map(crate::types::Plmn::as_str), Some("310260"));
+    }
+
+    #[test]
+    fn test_invalid_timezone_override_falls_back_to_default_clock() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut simulator = ModemNetworkSimulator::new(tx);
+        let chip_id: ModemId = 99;
+        let (_handler, sink) = MockModemHandler::new(false);
+
+        simulator
+            .new_modem_with_options(
+                chip_id,
+                sink,
+                ModemOptions {
+                    timezone_override: Some("Invalid/Zone".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("invalid timezone_override should fall back to default clock");
+        assert!(simulator.get_sim_metadata(chip_id).is_some());
     }
 }

@@ -21,6 +21,9 @@ SELECT_DEPS = select({
         "@nix",
         "@libc",
     ],
+    "@platforms//os:macos": [
+        "@libc",
+    ],
     "//conditions:default": [],
 })
 
@@ -34,6 +37,7 @@ netsim_rust_library(
     ],
     select_deps = SELECT_DEPS,
     test_deps = [
+        "//src/common",
         "//src/device-api:testing",
         "@tracing-subscriber",
     ],

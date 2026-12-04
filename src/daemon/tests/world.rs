@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use std::{
+    net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -41,13 +42,26 @@ use netsim_proto::{
     startup::{Chip as StartupChip, ChipInfo, DeviceInfo},
 };
 use netsim_rest_api::NetsimRestClient;
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 use websocket_server::ManualWebSocketClient;
 
 // Share a single gRPC Environment across all server instances within the same
 // process (namely during parallel test execution) to prevent Abseil lock
 // contention.
 static SHARED_ENV: OnceLock<Arc<grpcio::Environment>> = OnceLock::new();
+
+const KEEPALIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEPALIVE_HEADER_CAP: usize = 1024;
+const DEVICE_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+type IsolatedPacketStream = (
+    grpcio::ClientDuplexSender<PacketRequest>,
+    grpcio::ClientDuplexReceiver<netsim_proto::packet_streamer::PacketResponse>,
+);
 
 /// The BDD World for Daemon tests.
 pub struct World {
@@ -65,8 +79,11 @@ pub struct World {
 
     pub grpc_port: u16,
     pub http_port: u16,
+    env: Arc<grpcio::Environment>,
+    packet_streams: Vec<IsolatedPacketStream>,
     ws_port: Option<u16>,
     ws_client: Option<ManualWebSocketClient>,
+    keepalive_streams: Vec<tokio::net::TcpStream>,
     _temp_dir: PathBuf,
 }
 
@@ -94,6 +111,19 @@ impl World {
         args.logtostderr = true;
         args.no_shutdown = true;
         args.ws_port = Some(0);
+        Self::new_with_args(args).await
+    }
+
+    /// Construct a World from real CLI flags via clap::Parser::try_parse_from + sanitize().
+    pub async fn new_with_cli_args(cli_flags: &[&str]) -> Self {
+        let full_args: Vec<&str> = std::iter::once("netsimd")
+            .chain(std::iter::once("--no-http-proxy"))
+            .chain(cli_flags.iter().copied())
+            .collect();
+        let mut args = <daemon::Args as clap::Parser>::try_parse_from(full_args)
+            .expect("Failed to parse CLI flags");
+        args.sanitize();
+        args.logtostderr = true;
         Self::new_with_args(args).await
     }
 
@@ -129,7 +159,7 @@ impl World {
         let capture_client = daemon.capture_client().clone();
 
         let env = SHARED_ENV.get_or_init(|| Arc::new(grpcio::Environment::new(1))).clone();
-        let ch = ChannelBuilder::new(env).connect(&format!("localhost:{}", grpc_port));
+        let ch = ChannelBuilder::new(Arc::clone(&env)).connect(&format!("localhost:{}", grpc_port));
         let frontend_client = FrontendServiceClient::new(ch.clone());
         let access_point_client = AccessPointServiceClient::new(ch.clone());
         let nfc_client = NfcServiceClient::new(ch.clone());
@@ -147,8 +177,11 @@ impl World {
             packet_receiver: None,
             grpc_port,
             http_port,
+            env,
+            packet_streams: Vec::new(),
             ws_port,
             ws_client: None,
+            keepalive_streams: Vec::new(),
             _temp_dir: temp_dir,
         }
     }
@@ -335,25 +368,27 @@ impl World {
             .expect("RPC failed");
     }
 
+    /// When a CreateDevice gRPC request is sent, returning the raw RPC result.
+    pub async fn when_try_create_device_with_chips(
+        &mut self,
+        name: &str,
+        chips: Vec<ChipCreate>,
+    ) -> grpcio::Result<u32> {
+        let mut create_req = CreateDeviceRequest::new();
+        let mut device_create = DeviceCreate::new();
+        device_create.name = name.to_string();
+        device_create.chips = chips;
+        create_req.device = MessageField::some(device_create);
+        Ok(self.frontend_client.create_device_async(&create_req)?.await?.device.id)
+    }
+
     /// When I create a device with specific chips
     pub async fn when_create_device_with_chips(
         &mut self,
         name: &str,
         chips: Vec<ChipCreate>,
     ) -> u32 {
-        let mut create_req = CreateDeviceRequest::new();
-        let mut device_create = DeviceCreate::new();
-        device_create.name = name.to_string();
-        device_create.chips = chips;
-        create_req.device = MessageField::some(device_create);
-
-        let resp = self
-            .frontend_client
-            .create_device_async(&create_req)
-            .expect("CreateDevice failed")
-            .await
-            .expect("RPC failed");
-        resp.device.id
+        self.when_try_create_device_with_chips(name, chips).await.expect("CreateDevice failed")
     }
 
     /// When I patch a device
@@ -397,6 +432,13 @@ impl World {
         } else {
             panic!("No daemon spawned to shut down");
         }
+    }
+
+    /// Then the daemon and DeviceActor remain alive and serving across the entire window.
+    pub async fn then_daemon_stays_running(&mut self, duration_ms: u64) {
+        tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+        assert!(!self.is_daemon_finished(), "Daemon unexpectedly shut down within {duration_ms}ms");
+        let _ = self.when_list_devices().await;
     }
 
     pub fn is_daemon_finished(&self) -> bool {
@@ -706,6 +748,39 @@ impl World {
         assert!(devices.iter().any(|d| d.name == name));
     }
 
+    /// Then the device list does not contain a device matching `expected_name`.
+    pub async fn then_device_list_does_not_contain_by_name(&mut self, expected_name: &str) {
+        let devices = self.when_list_devices().await;
+        assert!(!devices.iter().any(|d| d.name == expected_name), "Unexpected '{expected_name}'");
+    }
+
+    /// Then the gRPC result is an `RpcFailure` whose status message contains `expected`.
+    pub fn then_rpc_error_contains<T: std::fmt::Debug>(result: grpcio::Result<T>, expected: &str) {
+        let Err(grpcio::Error::RpcFailure(status)) = result else {
+            panic!("Expected RpcFailure containing '{expected}', got {result:?}");
+        };
+        assert!(status.message().contains(expected), "Unexpected status: {status:?}");
+    }
+
+    /// Poll when_list_devices until expected_name is registered in DeviceActor.
+    pub async fn then_eventually_device_list_contains_by_name(&mut self, expected_name: &str) {
+        timeout(DEVICE_POLL_TIMEOUT, async {
+            loop {
+                let devices = self.when_list_devices().await;
+                if devices.iter().any(|d| d.name == expected_name) {
+                    return;
+                }
+                tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "Timed out waiting for device list to contain device with name '{expected_name}'"
+            )
+        });
+    }
+
     /// When I create a test device with detailed options
     pub async fn when_create_detailed_device(
         &mut self,
@@ -924,6 +999,25 @@ impl World {
         self.send_initial_info(chip_info).await;
     }
 
+    /// Send a non-loopback Bluetooth InitialInfo with an explicit device name so DeviceActor registers a device.
+    pub async fn when_send_device_initial_info(&mut self, device_name: &str) {
+        let mut chip = StartupChip::new();
+        chip.kind = EnumOrUnknown::new(ChipKind::BLUETOOTH);
+        chip.address = "33:33:33:33:33:33".to_string();
+        chip.manufacturer = "TestMfg".to_string();
+        chip.product_name = "TestProduct".to_string();
+
+        let mut device_info = DeviceInfo::new();
+        device_info.name = device_name.to_string();
+        device_info.kind = "EMULATOR".to_string();
+
+        let mut chip_info = ChipInfo::new();
+        chip_info.chip = MessageField::some(chip);
+        chip_info.device_info = MessageField::some(device_info);
+
+        self.send_initial_info(chip_info).await;
+    }
+
     async fn send_initial_info(&mut self, chip_info: ChipInfo) {
         let sender = self.packet_sender.as_mut().expect("No packet sender");
         let mut initial_req = PacketRequest::new();
@@ -1062,5 +1156,162 @@ impl World {
         })
         .await
         .expect("Transient BleScanner/BleSniffer devices were not cleaned up on disconnect");
+    }
+
+    /// When a launcher opens an HTTP /v1/keepalive upgrade lease.
+    pub async fn when_open_keepalive(&mut self) {
+        let mut stream =
+            match tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.http_port)).await {
+                Ok(s) => s,
+                Err(_) => tokio::net::TcpStream::connect(("localhost", self.http_port))
+                    .await
+                    .expect("Failed to connect to netsimd HTTP server for keepalive"),
+            };
+
+        const KEEPALIVE_REQ: &[u8] = b"GET /v1/keepalive HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: netsim-keepalive\r\n\r\n";
+        stream.write_all(KEEPALIVE_REQ).await.expect("Failed to write keepalive request");
+
+        let mut buf = [0u8; KEEPALIVE_HEADER_CAP];
+        let mut bytes_read = 0;
+        timeout(KEEPALIVE_HANDSHAKE_TIMEOUT, async {
+            while bytes_read < KEEPALIVE_HEADER_CAP {
+                let n = stream
+                    .read(&mut buf[bytes_read..])
+                    .await
+                    .expect("Failed to read keepalive response");
+                assert!(n > 0, "Unexpected EOF while reading keepalive response headers");
+                bytes_read += n;
+                if buf[..bytes_read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Timed out waiting for keepalive response");
+
+        let resp_str =
+            std::str::from_utf8(&buf[..bytes_read]).expect("Keepalive response is not valid UTF-8");
+        assert!(
+            resp_str.starts_with("HTTP/1.1 101 "),
+            "Expected HTTP/1.1 101 Switching Protocols, got: {resp_str}"
+        );
+        assert!(
+            resp_str.contains("\r\n\r\n"),
+            "Keepalive response headers not terminated with \\r\\n\\r\\n: {resp_str}"
+        );
+
+        self.keepalive_streams.push(stream);
+    }
+
+    /// When the most recently opened /v1/keepalive lease is closed.
+    pub fn when_close_keepalive(&mut self) {
+        self.keepalive_streams.pop().expect("Expected an active keepalive stream to close");
+    }
+
+    pub async fn when_connect_emulator_packet_stream(
+        &mut self,
+        device_name: &str,
+        adb_serial: &str,
+    ) {
+        let ch = ChannelBuilder::new(Arc::clone(&self.env))
+            .use_local_subchannel_pool(true)
+            .connect(&format!("localhost:{}", self.grpc_port));
+        let client = PacketStreamerClient::new(ch);
+        let (mut sender, receiver) =
+            client.stream_packets().expect("Failed to open emulator PacketStreamer stream");
+
+        let mut chip = StartupChip::new();
+        chip.kind = EnumOrUnknown::new(ChipKind::WIFI);
+
+        let mut device_info = DeviceInfo::new();
+        device_info.name = device_name.to_string();
+        device_info.kind = "EMULATOR".to_string();
+        device_info.adb_serial = adb_serial.to_string();
+
+        let mut chip_info = ChipInfo::new();
+        chip_info.chip = MessageField::some(chip);
+        chip_info.device_info = MessageField::some(device_info);
+
+        let mut initial_req = PacketRequest::new();
+        initial_req.set_initial_info(chip_info);
+        sender
+            .send((initial_req, grpcio::WriteFlags::default()))
+            .await
+            .expect("Failed to send emulator InitialInfo");
+
+        self.packet_streams.push((sender, receiver));
+    }
+
+    pub async fn then_rest_devices_have_adb_serials(
+        &mut self,
+        device_name: &str,
+        expected_serials: &[&str],
+    ) {
+        let rest_client = NetsimRestClient::new("localhost", self.http_port);
+        let mut expected: Vec<String> = expected_serials.iter().map(|s| (*s).to_string()).collect();
+        expected.sort();
+
+        let matched = timeout(Duration::from_secs(5), async {
+            loop {
+                let resp =
+                    rest_client.get_devices().send().await.expect("Failed to get devices via REST");
+                let devices: Vec<_> = resp
+                    .devices
+                    .into_iter()
+                    .filter(|d| !d.name.starts_with("gDevice-beacon-") && d.name == device_name)
+                    .collect();
+                if devices.len() == expected.len() {
+                    break devices;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Timed out waiting for simulated emulators to appear over REST");
+
+        let mut ids: Vec<u32> = matched.iter().map(|d| d.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), expected.len(), "Each emulator must receive a distinct device ID");
+
+        let mut actual: Vec<String> =
+            matched.iter().filter_map(|d| d.adb_serial().map(str::to_string)).collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    pub async fn then_grpc_devices_have_adb_serials(
+        &mut self,
+        device_name: &str,
+        expected_serials: &[&str],
+    ) {
+        let mut expected: Vec<String> = expected_serials.iter().map(|s| (*s).to_string()).collect();
+        expected.sort();
+
+        let matched = timeout(Duration::from_secs(5), async {
+            loop {
+                let devices: Vec<_> = self
+                    .when_list_devices()
+                    .await
+                    .into_iter()
+                    .filter(|d| !d.name.starts_with("gDevice-beacon-") && d.name == device_name)
+                    .collect();
+                if devices.len() == expected.len() {
+                    break devices;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Timed out waiting for simulated emulators to appear over gRPC");
+
+        let mut ids: Vec<u32> = matched.iter().map(|d| d.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), expected.len(), "Each emulator must receive a distinct device ID");
+
+        let mut actual: Vec<String> = matched.into_iter().map(|d| d.adb_serial).collect();
+        actual.sort();
+        assert_eq!(actual, expected);
     }
 }

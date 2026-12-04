@@ -105,8 +105,12 @@ impl InternalDevice {
 }
 
 impl DeviceActor {
+    fn has_active_clients(&self) -> bool {
+        self.devices.values().any(|d| !d.device.builtin) || !self.keepalives.is_empty()
+    }
+
     fn update_idle_state(&mut self, ctx: &mut DynContext<Self>) {
-        let has_active_devices = self.devices.values().any(|d| !d.device.builtin);
+        let has_active_devices = self.has_active_clients();
 
         if has_active_devices {
             self.has_seen_device = true;
@@ -894,7 +898,7 @@ impl DeviceActor {
 
     /// Callback for startup timeout
     pub(crate) fn on_startup_timeout(&mut self, ctx: &mut dyn Context<Self>) {
-        let has_active_devices = self.devices.values().any(|d| !d.device.builtin);
+        let has_active_devices = self.has_active_clients();
         if !self.has_seen_device && !has_active_devices {
             info!(
                 "DeviceActor: Startup timeout reached (no devices connected), initiating shutdown"
@@ -906,7 +910,7 @@ impl DeviceActor {
 
     /// Callback for idle timeout
     pub(crate) fn on_idle_timeout(&mut self, ctx: &mut dyn Context<Self>) {
-        let has_active_devices = self.devices.values().any(|d| !d.device.builtin);
+        let has_active_devices = self.has_active_clients();
         if !has_active_devices {
             info!("DeviceActor: Idle timeout reached, initiating shutdown");
             self.trigger_shutdown(ctx);
@@ -917,6 +921,7 @@ impl DeviceActor {
     /// Helper utility to initiate graceful shutdown, ensuring stats are
     /// flushed.
     fn trigger_shutdown(&mut self, ctx: &mut dyn Context<Self>) {
+        self.shutting_down = true;
         let stats_task = self.stats_write_task.take();
         if let Some(client) = self.self_client.clone() {
             tokio::spawn(async move {
@@ -1105,9 +1110,16 @@ fn resolve_chip_updates(
     }
     let mut resolved_chip_updates: HashMap<usize, Vec<ChipUpdate>> = HashMap::new();
     for u in chips {
-        if u.id.is_none() && u.name.as_deref().unwrap_or("").is_empty() && u.variant.is_none() {
+        let target_kind = u.target_kind();
+        if let (Some(expected), Some(variant)) = (target_kind, &u.variant)
+            && expected != variant.kind()
+        {
+            return Err(DeviceError::MismatchedChipKind { expected, actual: variant.kind() });
+        }
+        if u.id.is_none() && u.name.as_deref().unwrap_or("").is_empty() && target_kind.is_none() {
             return Err(DeviceError::InvalidInput(
-                "ChipUpdate requires at least one selector (id, name, or variant)".to_string(),
+                "ChipUpdate requires at least one selector (id, name, kind, or variant)"
+                    .to_string(),
             ));
         }
         let target_idx = if let Some(chip_id) = u.id {
@@ -1123,22 +1135,20 @@ fn resolve_chip_updates(
                         existing_device.device.name.clone(),
                     )
                 })?;
-            if let Some(variant) = &u.variant {
-                let expected_kind = variant.kind();
-                if actual_kind != expected_kind {
-                    return Err(DeviceError::MismatchedChipKind {
-                        expected: expected_kind,
-                        actual: actual_kind,
-                    });
-                }
+            if let Some(expected_kind) = target_kind
+                && actual_kind != expected_kind
+            {
+                return Err(DeviceError::MismatchedChipKind {
+                    expected: expected_kind,
+                    actual: actual_kind,
+                });
             }
             idx
         } else {
             let name = u.name.as_deref().unwrap_or("");
-            let kind = u.variant.as_ref().map(|v| v.kind());
             DeviceActor::match_target_chip(
                 &existing_device.device.chips,
-                kind,
+                target_kind,
                 name,
                 &existing_device.device.name,
             )?
@@ -1328,11 +1338,20 @@ impl ActorService for DeviceActor {
                 Ok(DeviceActionResult::Success)
             }
             DeviceAction::DeleteChip(chip_id) => {
-                let Some(device_id) = self.devices.iter().find_map(|(&dev_id, dev)| {
-                    dev.device.chips.iter().any(|c| c.id == chip_id.0).then_some(dev_id)
-                }) else {
+                let Some((device_id, is_external)) =
+                    self.devices.iter().find_map(|(&dev_id, dev)| {
+                        dev.device
+                            .chips
+                            .iter()
+                            .any(|c| c.id == chip_id.0)
+                            .then_some((dev_id, dev.guid.is_some()))
+                    })
+                else {
                     return Err(DeviceError::NotFound(format!("Chip not found: {chip_id}")));
                 };
+                if is_external {
+                    return Err(DeviceError::NotFound("Cannot delete external device".to_string()));
+                }
                 self.perform_chip_removal(device_id, chip_id, ctx).await?;
                 Ok(DeviceActionResult::Success)
             }
@@ -1367,6 +1386,22 @@ impl ActorService for DeviceActor {
                     }
                     Err(e) => Err(e),
                 }
+            }
+            DeviceAction::AcquireKeepalive => {
+                if self.shutting_down {
+                    return Err(DeviceError::ShuttingDown);
+                }
+                let id = self.next_keepalive_id;
+                self.next_keepalive_id += 1;
+                self.keepalives.insert(id);
+                self.update_idle_state(ctx);
+                Ok(DeviceActionResult::KeepaliveId(id))
+            }
+            DeviceAction::ReleaseKeepalive(id) => {
+                if self.keepalives.remove(&id) {
+                    self.update_idle_state(ctx);
+                }
+                Ok(DeviceActionResult::Success)
             }
         }
     }
@@ -1485,7 +1520,7 @@ mod tests {
         assert!(matches!(
             &err,
             DeviceError::InvalidInput(msg)
-                if msg == "ChipUpdate requires at least one selector (id, name, or variant)"
+                if msg == "ChipUpdate requires at least one selector (id, name, kind, or variant)"
         ));
 
         let empty_name_update = vec![ChipUpdate {
@@ -1499,7 +1534,7 @@ mod tests {
         assert!(matches!(
             &err2,
             DeviceError::InvalidInput(msg)
-                if msg == "ChipUpdate requires at least one selector (id, name, or variant)"
+                if msg == "ChipUpdate requires at least one selector (id, name, kind, or variant)"
         ));
     }
 
@@ -1621,5 +1656,221 @@ mod tests {
             resolve_chip_updates(id, &internal_device, &devices, disambiguated_update).unwrap();
         assert!(resolved.contains_key(&1));
         assert!(!resolved.contains_key(&0));
+    }
+
+    struct DummyContext;
+    impl Context<DeviceActor> for DummyContext {
+        fn set_interval(&mut self, _duration: std::time::Duration) {
+            unimplemented!()
+        }
+        fn add_stream(&mut self, _id: DeviceId, _stream: actor_framework::BoxStream) {
+            unimplemented!()
+        }
+        fn remove_stream(&mut self, _id: DeviceId) {
+            unimplemented!()
+        }
+        fn add_typed_stream(&mut self, _id: usize, _stream: actor_framework::BoxTypedStream<()>) {
+            unimplemented!()
+        }
+        fn remove_typed_stream(&mut self, _id: usize) {
+            unimplemented!()
+        }
+        fn spawn(&mut self, _id: DeviceId, _task: futures::future::BoxFuture<'static, DeviceId>) {
+            unimplemented!()
+        }
+        fn abort(&mut self, _id: DeviceId) {
+            unimplemented!()
+        }
+        fn shutdown(&mut self) {}
+        fn run_later(
+            &mut self,
+            _duration: std::time::Duration,
+            _f: actor_framework::TimerCallback<DeviceActor>,
+        ) -> actor_framework::TimerKey {
+            unimplemented!()
+        }
+        fn cancel_timer(&mut self, _key: actor_framework::TimerKey) {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_acquire_keepalive_rejected_when_shutting_down() {
+        let mut actor = DeviceActor::new(
+            HashMap::new(),
+            Arc::new(AtomicU32::new(1)),
+            None,
+            Box::new(link_api::MockLinkClient::new()),
+            None,
+            None,
+            "test".to_string(),
+            None,
+            None,
+            Arc::new(netsim_model::FrontendStats::default()),
+        );
+        let mut ctx = DummyContext;
+        actor.on_startup_timeout(&mut ctx);
+
+        let result = actor.handle_action(None, DeviceAction::AcquireKeepalive, &mut ctx).await;
+        assert!(matches!(result, Err(DeviceError::ShuttingDown)));
+    }
+
+    #[test]
+    fn test_resolve_chip_updates_matches_unique_chip_by_kind() {
+        let (id, internal_device, devices) = device_with_chips(vec![
+            Chip {
+                id: 10,
+                name: "bt-0".to_string(),
+                kind: ChipKind::BLUETOOTH,
+                ..Default::default()
+            },
+            Chip { id: 11, name: "wlan-0".to_string(), kind: ChipKind::WIFI, ..Default::default() },
+        ]);
+
+        let kind_only_update = vec![ChipUpdate {
+            kind: Some(ChipKind::WIFI),
+            manufacturer: Some("Updated".to_string()),
+            ..Default::default()
+        }];
+        let resolved =
+            resolve_chip_updates(id, &internal_device, &devices, kind_only_update).unwrap();
+        assert!(resolved.contains_key(&1));
+        assert!(!resolved.contains_key(&0));
+    }
+
+    #[test]
+    fn test_resolve_chip_updates_disambiguates_shared_name_by_kind() {
+        let (id, internal_device, devices) = device_with_chips(vec![
+            Chip {
+                id: 10,
+                name: "cvd-1".to_string(),
+                kind: ChipKind::BLUETOOTH,
+                ..Default::default()
+            },
+            Chip { id: 11, name: "cvd-1".to_string(), kind: ChipKind::WIFI, ..Default::default() },
+        ]);
+
+        let disambiguated_update = vec![ChipUpdate {
+            name: Some("cvd-1".to_string()),
+            kind: Some(ChipKind::WIFI),
+            manufacturer: Some("Updated".to_string()),
+            ..Default::default()
+        }];
+        let resolved =
+            resolve_chip_updates(id, &internal_device, &devices, disambiguated_update).unwrap();
+        assert!(resolved.contains_key(&1));
+        assert!(!resolved.contains_key(&0));
+    }
+
+    #[test]
+    fn test_resolve_chip_updates_rejects_ambiguous_kind_without_name_or_id() {
+        let (id, internal_device, devices) = device_with_chips(vec![
+            Chip { id: 10, name: "wlan-0".to_string(), kind: ChipKind::WIFI, ..Default::default() },
+            Chip { id: 11, name: "wlan-1".to_string(), kind: ChipKind::WIFI, ..Default::default() },
+        ]);
+
+        let ambiguous_update = vec![ChipUpdate {
+            kind: Some(ChipKind::WIFI),
+            manufacturer: Some("Updated".to_string()),
+            ..Default::default()
+        }];
+        let err =
+            resolve_chip_updates(id, &internal_device, &devices, ambiguous_update).unwrap_err();
+        assert!(matches!(&err, DeviceError::AmbiguousEmptyMatch { kind: ChipKind::WIFI }));
+    }
+
+    #[test]
+    fn test_resolve_chip_updates_rejects_mismatched_id_and_kind() {
+        let (id, internal_device, devices) = device_with_chips(vec![Chip {
+            id: 10,
+            name: "bt-0".to_string(),
+            kind: ChipKind::BLUETOOTH,
+            ..Default::default()
+        }]);
+
+        let mismatched_update = vec![ChipUpdate {
+            id: Some(ChipId(10)),
+            kind: Some(ChipKind::WIFI),
+            ..Default::default()
+        }];
+        let err =
+            resolve_chip_updates(id, &internal_device, &devices, mismatched_update).unwrap_err();
+        assert!(matches!(
+            &err,
+            DeviceError::MismatchedChipKind {
+                expected: ChipKind::WIFI,
+                actual: ChipKind::BLUETOOTH,
+            }
+        ));
+    }
+
+    #[test]
+    fn test_resolve_chip_updates_rejects_conflicting_kind_and_variant() {
+        let (id, internal_device, devices) = device_with_chips(vec![
+            Chip {
+                id: 10,
+                name: "bt-0".to_string(),
+                kind: ChipKind::BLUETOOTH,
+                ..Default::default()
+            },
+            Chip { id: 11, name: "wlan-0".to_string(), kind: ChipKind::WIFI, ..Default::default() },
+        ]);
+
+        let conflicting_update = vec![ChipUpdate {
+            kind: Some(ChipKind::BLUETOOTH),
+            variant: Some(netsim_model::ChipVariantUpdate::Wifi(
+                netsim_model::WifiUpdate::default(),
+            )),
+            ..Default::default()
+        }];
+        let err =
+            resolve_chip_updates(id, &internal_device, &devices, conflicting_update).unwrap_err();
+        assert!(matches!(
+            &err,
+            DeviceError::MismatchedChipKind {
+                expected: ChipKind::BLUETOOTH,
+                actual: ChipKind::WIFI,
+            }
+        ));
+    }
+
+    #[test]
+    fn test_resolve_chip_updates_rejects_unspecified_kind_without_other_selector() {
+        let (id, internal_device, devices) = device_with_chips(vec![Chip {
+            id: 10,
+            name: "bt-0".to_string(),
+            kind: ChipKind::BLUETOOTH,
+            ..Default::default()
+        }]);
+
+        let unspecified_update =
+            vec![ChipUpdate { kind: Some(ChipKind::UNSPECIFIED), ..Default::default() }];
+        let err =
+            resolve_chip_updates(id, &internal_device, &devices, unspecified_update).unwrap_err();
+        assert!(matches!(
+            &err,
+            DeviceError::InvalidInput(msg)
+                if msg == "ChipUpdate requires at least one selector (id, name, kind, or variant)"
+        ));
+    }
+
+    #[test]
+    fn test_resolve_chip_updates_allows_unspecified_kind_with_variant() {
+        let (id, internal_device, devices) = device_with_chips(vec![Chip {
+            id: 10,
+            name: "bt-0".to_string(),
+            kind: ChipKind::BLUETOOTH,
+            ..Default::default()
+        }]);
+
+        let update = vec![ChipUpdate {
+            kind: Some(ChipKind::UNSPECIFIED),
+            variant: Some(netsim_model::ChipVariantUpdate::Bluetooth(
+                netsim_model::BluetoothUpdate::default(),
+            )),
+            ..Default::default()
+        }];
+        let resolved = resolve_chip_updates(id, &internal_device, &devices, update).unwrap();
+        assert!(resolved.contains_key(&0));
     }
 }

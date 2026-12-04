@@ -82,6 +82,26 @@ alias(
     actual = "//src/daemon:netsimd",
 )
 
+platform(
+    name = "windows_x64_clang_cl",
+    constraint_values = [
+        "@platforms//os:windows",
+        "@platforms//cpu:x86_64",
+        "@rules_cc//cc/private/toolchain:clang-cl",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "windows_arm64_clang_cl",
+    constraint_values = [
+        "@platforms//os:windows",
+        "@platforms//cpu:aarch64",
+        "@rules_cc//cc/private/toolchain:clang-cl",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 py_test(
     name = "compile_install_task_test",
     srcs = [
@@ -96,4 +116,14 @@ py_test(
     data = ["//proto:netsim_proto_srcs"],
     imports = ["scripts"],
     main = "scripts/tasks/compile_install_task_test.py",
+)
+
+py_test(
+    name = "err_code_sites_test",
+    srcs = [
+        "scripts/err_code_sites.py",
+        "scripts/err_code_sites_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/err_code_sites_test.py",
 )
