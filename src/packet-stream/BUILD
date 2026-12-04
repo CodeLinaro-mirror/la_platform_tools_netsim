@@ -43,6 +43,7 @@ SELECT_DEPS = select({
     "@platforms//os:linux": [
         "@command-fds",
         "@nix",
+        "@socket2",
     ],
     "//conditions:default": [],
 })
