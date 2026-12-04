@@ -101,6 +101,13 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+config_setting(
+    name = "cuttlefish_macos",
+    constraint_values = ["@platforms//os:macos"],
+    flag_values = {":cuttlefish": "True"},
+    visibility = ["//visibility:public"],
+)
+
 alias(
     name = "netsim",
     actual = "//src/cli:netsim",
@@ -120,14 +127,22 @@ alias(
 cuttlefish_binary(
     name = "netsimd_cuttlefish",
     src = "//src/daemon:netsimd",
-    target_compatible_with = ["@platforms//os:linux"],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     visibility = ["//visibility:public"],
 )
 
 stripped_binaries(
     name = "netsimd_cuttlefish_stripped",
     srcs = [":netsimd_cuttlefish"],
-    target_compatible_with = ["@platforms//os:linux"],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     visibility = ["//visibility:public"],
 )
 
