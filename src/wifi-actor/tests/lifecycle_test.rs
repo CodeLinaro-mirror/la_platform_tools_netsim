@@ -389,3 +389,58 @@ async fn test_set_rf_state_missing_chip_returns_chip_not_found() {
         "expected ChipNotFound({missing_id}), got {err:?}",
     );
 }
+
+/// Scenario: Deleting a non-existent Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_delete_missing_chip_returns_chip_not_found() {
+    // Given a World with no Wi-Fi chip matching the target ChipId
+    let world = World::new().await;
+    let missing_id = ChipId(99);
+
+    // When WifiClient::delete is called for the missing ChipId
+    let err =
+        world.wifi_client.delete(missing_id).await.expect_err("deleting a missing chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == missing_id),
+        "expected ChipNotFound({missing_id}), got {err:?}",
+    );
+}
+
+/// Scenario: Resetting a non-existent Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_reset_missing_chip_returns_chip_not_found() {
+    // Given a World with no Wi-Fi chip matching the target ChipId
+    let world = World::new().await;
+    let missing_id = ChipId(99);
+
+    // When WifiClient::reset is called for the missing ChipId
+    let err =
+        world.wifi_client.reset(missing_id).await.expect_err("resetting a missing chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == missing_id),
+        "expected ChipNotFound({missing_id}), got {err:?}",
+    );
+}
+
+/// Scenario: Resetting a deleted Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_reset_deleted_chip_returns_chip_not_found() {
+    // Given a World where a Wi-Fi chip was created and then deleted
+    let mut world = World::new().await;
+    let chip_id = ChipId(world.given_a_chip(1).await);
+    world.wifi_client.delete(chip_id).await.expect("deleting an existing chip must succeed");
+
+    // When WifiClient::reset is called for the deleted ChipId
+    let err =
+        world.wifi_client.reset(chip_id).await.expect_err("resetting a deleted chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == chip_id),
+        "expected ChipNotFound({chip_id}), got {err:?}",
+    );
+}

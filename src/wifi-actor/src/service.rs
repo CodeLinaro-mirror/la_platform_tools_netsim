@@ -179,13 +179,15 @@ impl ActorService for WifiActor {
                 Ok(WifiResponse::HostMdnsForwardingEnabled(self.forward_host_mdns))
             }
             WifiReq::Reset { id } => {
+                let initial_chip = self
+                    .initial_chips
+                    .get(&id)
+                    .ok_or(WifiError::Chip(ChipError::ChipNotFound(id)))?;
+                let chip = self
+                    .active_chips
+                    .get_mut(&id)
+                    .ok_or(WifiError::Chip(ChipError::ChipNotFound(id)))?;
                 self.medium.reset(id.0);
-                let initial_chip = self.initial_chips.get(&id).ok_or_else(|| {
-                    WifiError::Internal(Box::from(format!("Initial chip not found: {id}")))
-                })?;
-                let chip = self.active_chips.get_mut(&id).ok_or_else(|| {
-                    WifiError::Internal(Box::from(format!("Chip not found: {id}")))
-                })?;
                 *chip = initial_chip.clone();
                 let chip = chip.clone();
                 Ok(WifiResponse::Chip(Box::new(chip)))

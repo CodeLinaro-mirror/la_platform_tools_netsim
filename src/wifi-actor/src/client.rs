@@ -105,7 +105,7 @@ impl ChipClient for WifiClient {
     }
 
     async fn delete(&self, id: ChipId) -> Result<(), ClientError> {
-        self.inner.delete(id).await.map_err(|e| ClientError::Send(e.to_string()))
+        self.inner.delete(id).await.map_err(ClientError::from)
     }
 
     async fn read_statistics(&self) -> Result<Box<[NetsimRadioStats]>, ClientError> {
@@ -132,7 +132,7 @@ impl ChipClient for WifiClient {
         match self.inner.perform_action(Some(id), crate::wifi_actor::WifiReq::Reset { id }).await {
             Ok(crate::wifi_actor::WifiResponse::Chip(chip)) => Ok(*chip),
             Ok(_) => Err(ClientError::Recv("Unexpected action result for reset".into())),
-            Err(e) => Err(ClientError::Send(e.to_string())),
+            Err(e) => Err(ClientError::from(e)),
         }
     }
 
