@@ -14,7 +14,7 @@
 
 use std::{
     collections::HashMap,
-    env, io,
+    io,
     path::PathBuf,
     sync::{Arc, OnceLock, atomic::AtomicU32},
     time::Duration,
@@ -42,7 +42,7 @@ use netsim_model::{
     PacketStream as ApiPacketStream, Pose, set_if_some,
 };
 use packet_stream::{
-    StreamAddress, Streams,
+    StreamAddress, Streams, non_empty_trimmed,
     transport::traits::{PacketSink, PacketStream},
 };
 use slirp_actor::SlirpClient;
@@ -105,6 +105,28 @@ async fn run_loopback(stream: PacketStream, sink: PacketSink, device_name: &str)
     info!("Loopback packet stream for {device_name} closed");
 }
 
+fn cellular_chip_variant(
+    chip: &packet_stream::Chip,
+    device_info: Option<&packet_stream::DeviceInfo>,
+    quirks: netsim_model::Quirks,
+    network_configs: Vec<netsim_model::CellNetworkConfig>,
+) -> netsim_model::ChipVariant {
+    let cell_props = chip.cellular_properties.as_ref();
+    let sim_type = cell_props.and_then(|p| p.sim_type);
+    let sim_profile = non_empty_trimmed(cell_props.and_then(|p| p.sim_profile.as_deref()));
+    let phone_number = non_empty_trimmed(cell_props.and_then(|p| p.phone_number.as_deref()));
+    let timezone_override = non_empty_trimmed(device_info.and_then(|d| d.timezone.as_deref()));
+    netsim_model::ChipVariant::Cell(netsim_model::Cell {
+        sim_type,
+        sim_profile,
+        phone_number,
+        timezone_override,
+        quirks,
+        network_configs,
+        ..Default::default()
+    })
+}
+
 async fn handle_new_connection(
     device_client: DeviceClient,
     _capture_client: CaptureClient,
@@ -124,12 +146,9 @@ async fn handle_new_connection(
         device_info: chip_info.device_info.clone().map(Into::into),
     };
 
-    let mut chip = match chip_info.chip {
-        Some(chip) => chip,
-        None => {
-            warn!("ChipInfo missing 'chip' field for {}. Dropping connection.", chip_info.name);
-            return;
-        }
+    let Some(mut chip) = chip_info.chip else {
+        warn!("ChipInfo missing 'chip' field for {}. Dropping connection.", chip_info.name);
+        return;
     };
 
     if chip.loopback {
@@ -180,26 +199,16 @@ async fn handle_new_connection(
                 Vec::new()
             };
 
-            let timezone_override = chip_info
-                .device_info
-                .as_ref()
-                .and_then(|d| d.timezone.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            Some(netsim_model::ChipVariant::Cell(netsim_model::Cell {
-                sim_type: chip.sim_type,
-                sim_profile: chip.sim_profile.clone(),
-                timezone_override,
+            Some(cellular_chip_variant(
+                &chip,
+                chip_info.device_info.as_ref(),
                 quirks,
                 network_configs,
-                ..Default::default()
-            }))
+            ))
         }
         ChipKind::NFC => Some(netsim_model::ChipVariant::Nfc(netsim_model::Nfc::default())),
         ChipKind::ETHERNET | ChipKind::CELLULAR_DATA => None,
-        kind => {
+        kind @ ChipKind::UNSPECIFIED => {
             error!("Unsupported chip kind: {kind}");
             return;
         }
@@ -368,7 +377,7 @@ fn setup_grpc_listener(
         version,
         frontend_stats,
     )
-    .map_err(|e| init_error(format!("Failed to start gRPC server: {}", e)))?;
+    .map_err(|e| init_error(format!("Failed to start gRPC server: {e}")))?;
 
     let listener = grpc_server::ChannelTransportListener {
         rx: new_connection_rx,
@@ -424,7 +433,7 @@ pub struct NetsimDaemon {
     /// Command line arguments passed to the daemon.
     args: Args,
     /// The gRPC server instance (kept alive).
-    _grpc_server: Option<grpcio::Server>,
+    grpc_server: Option<grpcio::Server>,
     /// The port the HTTP /v1 API is listening on.
     http_port: Option<u16>,
     /// The HTTP listener task, aborted when the daemon is dropped so the HTTP
@@ -455,7 +464,7 @@ pub struct NetsimDaemon {
     wifi_client: wifi_actor::WifiClient,
     chip_clients: HashMap<ChipKind, Box<dyn ChipClient>>,
     /// Guard holding the discovery INI file lock. Declared as the last field so
-    /// `netsim.ini.lock` is released only after `_grpc_server`, actor clients,
+    /// `netsim.ini.lock` is released only after `grpc_server`, actor clients,
     /// and task handles are dropped (Rust drops struct fields in declaration
     /// order).
     _ini_guard: IniFileInitialized,
@@ -534,13 +543,6 @@ impl NetsimDaemon {
         }
 
         info!("netsim startup");
-
-        // enable Rust backtrace by setting env RUST_BACKTRACE=full
-        // SAFETY: Single-threaded initialization code. Caller must guarantee
-        // this.
-        unsafe {
-            env::set_var("RUST_BACKTRACE", "full");
-        }
 
         // Log where netsim artifacts are located
         info!("Artifacts: {:?}", netsimd_temp_dir());
@@ -644,7 +646,7 @@ impl NetsimDaemon {
         info!("INI file path: {}", ini_guard.path().display());
 
         let artifact_dir = if cfg!(feature = "testing") {
-            ini_guard.path().parent().map(|p| p.to_path_buf()).unwrap_or_else(netsimd_temp_dir)
+            ini_guard.path().parent().map_or_else(netsimd_temp_dir, std::path::Path::to_path_buf)
         } else {
             netsimd_temp_dir()
         };
@@ -772,7 +774,7 @@ impl NetsimDaemon {
             resolve_port_with_env(args.hci_port, "NETSIM_HCI_PORT", |name| std::env::var(name))
                 .unwrap_or_else(|| get_hci_port(0, instance_num - 1) as u16);
         let mut actual_hci_port = None;
-        let mut hci_task = None;
+        let mut hci_listener = None;
         if let Some(listener) = bind_tcp_loopback_with_ephemeral_fallback(
             resolved_hci_port,
             is_explicit_hci,
@@ -784,12 +786,12 @@ impl NetsimDaemon {
             ))
         })? {
             actual_hci_port = Some(listener.local_addr().map_err(init_error)?.port());
-            hci_task = Some(tokio::spawn(hci_server::run(listener, device_client.clone())));
+            hci_listener = Some(listener);
         }
 
         // WebSocket server
         let mut actual_ws_port = None;
-        let mut ws_task = None;
+        let mut ws_listener = None;
         let resolved_ws_port_opt =
             resolve_port_with_env(args.ws_port, "NETSIM_WS_PORT", |name| std::env::var(name));
         let websocket_port = resolved_ws_port_opt.map(|p| p + instance_num - 1);
@@ -797,10 +799,7 @@ impl NetsimDaemon {
             match bind_tcp_loopback(ws_port) {
                 Ok(listener) => {
                     actual_ws_port = Some(listener.local_addr().map_err(init_error)?.port());
-                    ws_task = Some(tokio::spawn(websocket_server::server::run(
-                        listener,
-                        device_client.clone(),
-                    )));
+                    ws_listener = Some(listener);
                 }
                 Err(e) => {
                     return Err(init_error(format!(
@@ -849,6 +848,11 @@ impl NetsimDaemon {
                 )
                 .await
             {
+                if resolved_tcp_port_opt.is_some() {
+                    return Err(init_error(format!(
+                        "Failed to bind requested TCP forwarder port {tcp_port}: {error}"
+                    )));
+                }
                 error!(%error, "Failed to start TCP forwarder listener");
             } else if let Some(packet_stream::StreamAddress::Tcp(socket_addr)) =
                 streams.listener_address("tcp")
@@ -981,7 +985,7 @@ impl NetsimDaemon {
         // Write netsim.ini atomically ONLY after DeviceActor, Default AP, and test beacons
         // are running so external launchers cannot connect before actors are ready.
         let initialized_guard = ini_guard.write(&ini_data).map_err(init_error)?;
-        let ini_path = initialized_guard.path().to_path_buf();
+        let ini_path = initialized_guard.path().clone();
         let ini_lock_inode = initialized_guard.lock_inode();
         info!("Wrote to INI file {}", ini_path.display());
 
@@ -996,6 +1000,11 @@ impl NetsimDaemon {
             capture_client.clone(),
             get_version(),
         ));
+        let hci_task = hci_listener
+            .map(|listener| tokio::spawn(hci_server::run(listener, device_client.clone())));
+        let ws_task = ws_listener.map(|listener| {
+            tokio::spawn(websocket_server::server::run(listener, device_client.clone()))
+        });
 
         Ok(StartUpMode::Owner(NetsimDaemon {
             device_client,
@@ -1005,7 +1014,7 @@ impl NetsimDaemon {
             streams,
             listener_addresses,
             args,
-            _grpc_server: Some(grpc_server),
+            grpc_server: Some(grpc_server),
             http_port: Some(actual_http_port),
             http_task,
             hci_port: actual_hci_port,
@@ -1071,7 +1080,7 @@ impl NetsimDaemon {
         let chips_fut = futures::future::join_all(self.chip_clients.values().map(|c| c.shutdown()));
 
         // Execute all shutdown dispatches concurrently
-        let (link_res, _, chips_res) = tokio::join!(link_fut, slirp_fut, chips_fut);
+        let (link_res, (), chips_res) = tokio::join!(link_fut, slirp_fut, chips_fut);
 
         if let Err(error) = link_res {
             warn!(%error, "LinkActor shutdown error");
@@ -1107,7 +1116,7 @@ impl NetsimDaemon {
         result: Option<Result<(), tokio::task::JoinError>>,
     ) -> bool {
         match result {
-            Some(Ok(_)) => {
+            Some(Ok(())) => {
                 info!("A secondary server task completed. Shutting down.");
                 true
             }
@@ -1206,7 +1215,7 @@ impl NetsimDaemon {
         });
 
         IniFileInitialized::unlink_discovery_file_if_owner(&self.ini_path, self.ini_lock_inode);
-        let grpc_shutdown = self._grpc_server.as_mut().map(|s| {
+        let grpc_shutdown = self.grpc_server.as_mut().map(|s| {
             let fut = s.shutdown();
             s.cancel_all_calls();
             fut
@@ -1300,7 +1309,7 @@ async fn shutdown_signal() {
                     break;
                 }
             }
-            _ = &mut terminate_fut => {
+            () = &mut terminate_fut => {
                 info!("Termination signal received");
                 break;
             }
@@ -1349,7 +1358,7 @@ mod tests {
             "VALID" => Ok("1234".to_string()),
             "WHITESPACE" => Ok("  5678  ".to_string()),
             "INVALID" => Ok("not_a_port".to_string()),
-            "EMPTY" => Ok("".to_string()),
+            "EMPTY" => Ok(String::new()),
             "OVERFLOW" => Ok("999999".to_string()),
             _ => Err(std::env::VarError::NotPresent),
         };
@@ -1503,5 +1512,31 @@ mod tests {
         assert!(!finished_in_time);
         assert!(start.elapsed() < Duration::from_secs(1));
         drop(unblock_zip_tx);
+    }
+
+    #[test]
+    fn test_cellular_chip_variant_reads_cellular_properties() {
+        let mut chip = packet_stream::Chip::new(ChipKind::CELLULAR, "modem");
+        chip.cellular_properties = Some(packet_stream::CellularProperties {
+            sim_type: Some(2),
+            sim_profile: Some("  <p/>  ".to_string()),
+            phone_number: Some("  15551234567  ".to_string()),
+        });
+        let device_info = packet_stream::DeviceInfo {
+            timezone: Some("  UTC  ".to_string()),
+            ..Default::default()
+        };
+        let netsim_model::ChipVariant::Cell(cell) = cellular_chip_variant(
+            &chip,
+            Some(&device_info),
+            netsim_model::Quirks::default(),
+            Vec::new(),
+        ) else {
+            panic!("expected Cell variant");
+        };
+        assert_eq!(cell.sim_type, Some(2));
+        assert_eq!(cell.sim_profile.as_deref(), Some("<p/>"));
+        assert_eq!(cell.phone_number.as_deref(), Some("15551234567"));
+        assert_eq!(cell.timezone_override.as_deref(), Some("UTC"));
     }
 }

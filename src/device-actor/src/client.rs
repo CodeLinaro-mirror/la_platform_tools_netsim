@@ -16,9 +16,13 @@
 //!
 //! Provides the [`DeviceClient`] struct for interacting with Device actors.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    error::Error as StdError,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use actor_framework::ActorClient;
@@ -27,12 +31,12 @@ use futures::TryFutureExt;
 use netsim_model::ClientError;
 use tracing::debug;
 
-use crate::DeviceActor;
+use crate::{DeviceActor, DeviceError};
 
 #[derive(Clone)]
 pub struct DeviceClient {
     pub(crate) inner: Box<dyn ActorClient<DeviceActor>>,
-    shutting_down: Arc<AtomicBool>,
+    shutting_down_calls: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for DeviceClient {
@@ -43,7 +47,7 @@ impl std::fmt::Debug for DeviceClient {
 
 impl DeviceClient {
     pub fn new(inner: Box<dyn ActorClient<DeviceActor>>) -> Self {
-        Self { inner, shutting_down: Arc::new(AtomicBool::new(false)) }
+        Self { inner, shutting_down_calls: Arc::new(AtomicUsize::new(0)) }
     }
 }
 
@@ -290,13 +294,40 @@ impl DeviceClient {
     /// Shuts down the device actor.
     pub async fn shutdown(&self) -> Result<(), ClientError> {
         debug!("Sending shutdown request");
-        self.shutting_down.store(true, Ordering::Release);
+        self.shutting_down_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.shutdown().err_into::<ClientError>().await
     }
 
     /// Returns true once a normal [`Self::shutdown`] has been initiated.
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.shutting_down_calls.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns whether `shutdown()` has been requested more than once across
+    /// cloned clients.
+    pub(crate) fn has_concurrent_shutdown(&self) -> bool {
+        self.shutting_down_calls.load(Ordering::Acquire) > 1
+    }
+
+    /// Returns true when a packet-sink write error is an unexpected failure
+    /// rather than a normal guest disconnect or [`Self::shutdown`].
+    pub fn should_record_sink_error(&self, err: &io::Error) -> bool {
+        !self.is_shutting_down()
+            && !matches!(
+                leaf_io_error_kind(err),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            )
+    }
+
+    /// Returns true when a background [`DeviceClient`] error is expected
+    /// because the target device was removed or [`Self::shutdown`] started.
+    pub fn is_expected_teardown_error(&self, err: &ClientError) -> bool {
+        matches!(DeviceError::downcast_from(err), Some(DeviceError::DeviceNotFound(_)))
+            || crate::err::is_expected_shutdown_actor_error(err, self.is_shutting_down())
     }
 
     /// Triggers a persistence of the current statistics to disk.
@@ -307,4 +338,23 @@ impl DeviceClient {
             .await
             .map(|_| ())
     }
+}
+
+fn leaf_io_error_kind(err: &io::Error) -> io::ErrorKind {
+    let mut kind = err.kind();
+    let mut curr: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(err_ref) = curr {
+        if let Some(io_err) = err_ref.downcast_ref::<io::Error>() {
+            if io_err.kind() != io::ErrorKind::Other {
+                kind = io_err.kind();
+            }
+            curr = io_err
+                .get_ref()
+                .map(|inner| inner as &(dyn StdError + 'static))
+                .or_else(|| io_err.source());
+        } else {
+            curr = err_ref.source();
+        }
+    }
+    kind
 }

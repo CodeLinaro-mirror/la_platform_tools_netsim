@@ -117,7 +117,7 @@ pub(crate) mod api {
     impl DeviceUpdate {
         pub fn apply(&self, device: &mut super::Device) {
             if let Some(name) = &self.name {
-                device.name = name.clone();
+                device.name.clone_from(name);
             }
             if let Some(visible) = self.visible {
                 device.visible = visible;
@@ -210,15 +210,20 @@ pub(crate) mod api {
                     crate::chip::ChipVariant::Wifi(crate::wifi::Wifi::from(wifi))
                 }
                 ChipCreateVariant::Uwb(uwb) => crate::chip::ChipVariant::Uwb(Uwb::from(uwb)),
-                ChipCreateVariant::Cell(cell) => {
-                    crate::chip::ChipVariant::Cell(crate::cell::Cell {
-                        sim_type: cell.sim_type,
-                        sim_profile: cell.sim_profile,
-                        timezone_override: cell.timezone_override,
-                        network_configs: cell.network_configs,
-                        ..Default::default()
-                    })
-                }
+                ChipCreateVariant::Cell(CellCreate {
+                    sim_type,
+                    sim_profile,
+                    phone_number,
+                    timezone_override,
+                    network_configs,
+                }) => crate::chip::ChipVariant::Cell(crate::cell::Cell {
+                    sim_type,
+                    sim_profile,
+                    phone_number,
+                    timezone_override,
+                    network_configs,
+                    ..Default::default()
+                }),
                 ChipCreateVariant::CellularData(cell_data) => {
                     crate::chip::ChipVariant::CellularData(
                         crate::cellular_data::CellularData::from(cell_data),
@@ -276,6 +281,7 @@ pub(crate) mod api {
                         ChipCreateVariant::Cell(crate::chip::CellCreate {
                             sim_type: cell.sim_type,
                             sim_profile: cell.sim_profile,
+                            phone_number: cell.phone_number,
                             timezone_override: cell.timezone_override,
                             network_configs: cell.network_configs,
                         })
@@ -331,8 +337,28 @@ pub struct DeviceInfo {
     pub adb_serial: String,
 }
 
+// ADB computes `emulator-<adb_port - 1>` from the emulator's ADB TCP port
+// (`packages/modules/adb/client/transport_emulator.cpp`). Valid emulator ADB
+// TCP ports start at 2 (yielding `emulator-1`) through `u16::MAX` (`65535`).
+const MIN_VALID_ADB_PORT: i32 = 2;
+const MAX_VALID_ADB_PORT: i32 = u16::MAX as i32;
+const EMULATOR_DEVICE_KIND: &str = "EMULATOR";
+
+fn resolve_adb_serial(kind: &str, adb_serial: String, adb_port: i32) -> String {
+    if !adb_serial.is_empty() {
+        return adb_serial;
+    }
+    if kind.eq_ignore_ascii_case(EMULATOR_DEVICE_KIND)
+        && (MIN_VALID_ADB_PORT..=MAX_VALID_ADB_PORT).contains(&adb_port)
+    {
+        return format!("emulator-{}", adb_port - 1);
+    }
+    String::new()
+}
+
 impl From<netsim_types::DeviceInfo> for DeviceInfo {
     fn from(info: netsim_types::DeviceInfo) -> Self {
+        let adb_serial = resolve_adb_serial(&info.kind, info.adb_serial, info.adb_port);
         Self {
             name: info.name,
             kind: info.kind,
@@ -343,7 +369,7 @@ impl From<netsim_types::DeviceInfo> for DeviceInfo {
             arch: info.arch,
             avd_path: info.avd_path,
             timezone: info.timezone,
-            adb_serial: info.adb_serial,
+            adb_serial,
         }
     }
 }
@@ -396,7 +422,7 @@ impl fmt::Debug for DeviceAddChip {
 #[cfg(test)]
 mod tests {
     use super::{
-        api::{ChipCreateVariant, DeviceCreate, DeviceUpdate},
+        api::{ChipCreateVariant, DeviceChipCreate, DeviceCreate, DeviceUpdate},
         *,
     };
 
@@ -792,5 +818,53 @@ mod tests {
         };
         let model_info = DeviceInfo::from(types_info);
         assert_eq!(model_info.adb_serial, "emulator-5554");
+    }
+
+    #[test]
+    fn test_device_chip_create_cell_round_trips_phone_number() {
+        let chip = crate::chip::Chip {
+            variant: Some(crate::chip::ChipVariant::Cell(crate::cell::Cell {
+                phone_number: Some("15551234567".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let create = DeviceChipCreate::from(chip);
+        let ChipCreateVariant::Cell(cell_create) = &create.chip else {
+            panic!("expected CellCreate variant");
+        };
+        assert_eq!(cell_create.phone_number.as_deref(), Some("15551234567"));
+
+        let round_tripped = crate::chip::Chip::from(create);
+        let Some(crate::chip::ChipVariant::Cell(cell)) = &round_tripped.variant else {
+            panic!("expected Cell variant");
+        };
+        assert_eq!(cell.phone_number.as_deref(), Some("15551234567"));
+    }
+
+    #[test]
+    fn test_device_info_from_types_resolves_adb_serial_from_adb_port() {
+        for (kind, adb_serial, adb_port, expected) in [
+            ("EMULATOR", "", 5555, "emulator-5554"),
+            ("emulator", "", 5567, "emulator-5566"),
+            ("EMULATOR", "emulator-5558", 5555, "emulator-5558"),
+            ("EMULATOR", "", 2, "emulator-1"),
+            ("EMULATOR", "", 65535, "emulator-65534"),
+            ("CUTTLEFISH", "", 6520, ""),
+            ("", "", 5555, ""),
+            ("EMULATOR", "", -1, ""),
+            ("EMULATOR", "", 0, ""),
+            ("EMULATOR", "", 1, ""),
+            ("EMULATOR", "", 65536, ""),
+        ] {
+            let info = DeviceInfo::from(netsim_types::DeviceInfo {
+                kind: kind.to_string(),
+                adb_serial: adb_serial.to_string(),
+                adb_port,
+                ..Default::default()
+            });
+            assert_eq!(info.adb_serial, expected, "kind={kind:?}, port={adb_port}");
+        }
     }
 }

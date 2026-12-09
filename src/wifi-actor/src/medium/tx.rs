@@ -29,7 +29,7 @@ use crate::{
     error::WifiError,
     medium::{
         core::Medium,
-        types::{Station, WifiResult},
+        types::{Station, TxActivity, WifiResult},
         utils::{self, build_tx_info},
     },
     stats::WifiApi,
@@ -120,11 +120,12 @@ impl Medium {
         out_queue: &mut Vec<(u32, Bytes)>,
     ) -> WifiResult<()> {
         if !acked
+            && frame.attrs.freq.is_some()
+            && self.clients.get(&client_id).is_some_and(super::types::Client::has_p2p_action)
+            && matches!(self.classify_tx_activity(&frame.ieee80211), TxActivity::P2pAction)
             && let Some(client) = self.clients.get_mut(&client_id)
-            && client.in_p2p_action
         {
-            client.in_p2p_listen = true;
-            client.in_p2p_action = false;
+            client.on_tx_nack();
         }
         let tx_info = build_tx_info(&frame.hwsim_msg, acked)?;
         self.push_packet(client_id, &tx_info, out_queue)?;
@@ -239,11 +240,11 @@ impl Medium {
                     target_frame.set_destination(&target_mac);
                 }
 
-                let frame_to_send =
-                    match self.prepare_frame_for_delivery(&target_frame, &ieee80211, is_infra) {
-                        Some(f) => f,
-                        None => continue,
-                    };
+                let Some(frame_to_send) =
+                    self.prepare_frame_for_delivery(&target_frame, &ieee80211, is_infra)
+                else {
+                    continue;
+                };
 
                 let msg = utils::create_hwsim_msg_from_frame(
                     &frame_to_send,
@@ -302,7 +303,7 @@ impl Medium {
         let source_addr = ieee80211.get_source();
         let source = self.get_station(&source_addr)?.clone();
         let dest_addr = ieee80211.get_destination();
-        let via_infra_ap = ieee80211.get_bssid().is_some_and(|b| self.key_store.has_bssid(&b));
+        let via_infra_ap = self.is_hosted_ap_frame(ieee80211);
 
         let mut targets = self.resolve_targets(&dest_addr);
         let mut flooded = false;
@@ -348,6 +349,7 @@ impl Medium {
         let src_enabled = self.enabled(source.client_id)?;
         let mut acked = dest_addr.is_multicast() && src_enabled;
         let targets_len = targets.len();
+        let now_ms = self.clock.now_millis();
 
         for dest in targets {
             // Drop unicast packets destined to the sender itself (invalid for hwsim)
@@ -380,13 +382,10 @@ impl Medium {
                 }
 
                 // 3. Encryption and Fallback
-                let frame_to_send = match self.prepare_frame_for_delivery(
-                    &target_frame,
-                    &reflected_frame,
-                    is_infra,
-                ) {
-                    Some(f) => f,
-                    None => continue, // Skip on decode failure in transmit
+                let Some(frame_to_send) =
+                    self.prepare_frame_for_delivery(&target_frame, &reflected_frame, is_infra)
+                else {
+                    continue; // Skip on decode failure in transmit
                 };
 
                 let msg_result =
@@ -399,10 +398,10 @@ impl Medium {
                         self.push_packet(dest.client_id, &msg, out_queue)?;
                         self.incr_rx(dest.client_id)?;
                         if (!flooded || targets_len == 1)
-                            && self
-                                .clients
-                                .get(&dest.client_id)
-                                .is_some_and(|c| c.is_reachable_on_freq(frame.attrs.freq))
+                            && ((via_infra_ap && ieee80211.is_to_ap())
+                                || self.clients.get(&dest.client_id).is_some_and(|c| {
+                                    c.is_reachable_on_freq(frame.attrs.freq, now_ms)
+                                }))
                         {
                             acked = true;
                         }
@@ -455,13 +454,13 @@ impl Medium {
                                 {
                                     match (vs_hdr.oui, vs_hdr.oui_type) {
                                         (nan::OUI, nan::OUI_TYPE) => {
-                                            self.parse_nan_action(sharing_payload)
+                                            self.parse_nan_action(sharing_payload);
                                         }
                                         (p2p::OUI, p2p::OUI_TYPE) => {
-                                            self.parse_p2p_action(sharing_payload)
+                                            self.parse_p2p_action(sharing_payload);
                                         }
                                         (dpp::OUI, dpp::OUI_TYPE) => {
-                                            self.parse_dpp_action(sharing_payload)
+                                            self.parse_dpp_action(sharing_payload);
                                         }
                                         _ => {}
                                     }
@@ -480,32 +479,52 @@ impl Medium {
                     if stype == management_subtype::PROBE_REQUEST {
                         let source_addr = ieee80211.get_source();
                         self.active_p2p_groups.remove(&source_addr);
-                        if let Some(listen_freq) = self.p2p_listen_freq(ieee80211)
-                            && let Some(client_id) = self.get_station_chip_id(&source_addr)
-                            && let Some(client) = self.clients.get_mut(&client_id)
-                        {
-                            client.listen_freq = Some(listen_freq);
-                        }
                     }
                     self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerDiscoverPeers);
                 }
                 if (stype == management_subtype::BEACON
                     || stype == management_subtype::PROBE_RESPONSE)
                     && self.is_p2p_go(ieee80211)
+                    && self.active_p2p_groups.insert(ieee80211.get_source())
                 {
-                    let source_addr = ieee80211.get_source();
-                    if let Some(client_id) = self.get_station_chip_id(&source_addr)
-                        && let Some(client) = self.clients.get_mut(&client_id)
-                    {
-                        client.listen_freq = None;
-                        client.in_p2p_listen = false;
-                        client.in_p2p_action = false;
-                    }
-                    if self.active_p2p_groups.insert(source_addr) {
-                        self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerCreateGroup);
-                    }
+                    self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerCreateGroup);
                 }
             }
+        }
+    }
+
+    pub(super) fn classify_tx_activity(&self, ieee80211: &Ieee80211) -> TxActivity {
+        use netsim_packets::{category, management_subtype};
+
+        if self.key_store.has_bssid(&ieee80211.get_addr1()) {
+            return TxActivity::HostedAp;
+        }
+        if !ieee80211.is_mgmt() {
+            return TxActivity::Other;
+        }
+        match ieee80211.stype() {
+            management_subtype::PROBE_REQUEST => {
+                match (ieee80211.get_destination().is_multicast(), self.has_p2p_ie(ieee80211)) {
+                    (true, true) => {
+                        TxActivity::P2pSearchProbe { listen_freq: self.p2p_listen_freq(ieee80211) }
+                    }
+                    (true, false) => TxActivity::ScanProbe,
+                    (false, true) => TxActivity::P2pAction,
+                    (false, false) => TxActivity::Other,
+                }
+            }
+            management_subtype::PROBE_RESPONSE
+                if self.has_p2p_ie(ieee80211) && !self.is_p2p_go(ieee80211) =>
+            {
+                TxActivity::P2pListenProbeResp
+            }
+            management_subtype::ACTION
+                if !ieee80211.needs_decryption()
+                    && ieee80211.get_payload().first() == Some(&category::PUBLIC) =>
+            {
+                TxActivity::P2pAction
+            }
+            _ => TxActivity::Other,
         }
     }
 
@@ -627,21 +646,17 @@ impl Medium {
     fn parse_p2p_action(&mut self, sharing_payload: &[u8]) {
         use netsim_packets::p2p;
 
-        if let Some(&p2p_subtype) = sharing_payload.first() {
-            match p2p_subtype {
-                p2p::action_type::GO_NEG_REQ
-                | p2p::action_type::GO_NEG_RESP
-                | p2p::action_type::GO_NEG_CONF => {
-                    self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
-                }
-                p2p::action_type::INVITATION_REQ | p2p::action_type::INVITATION_RESP => {
-                    self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
-                }
-                p2p::action_type::PROV_DISC_REQ | p2p::action_type::PROV_DISC_RESP => {
-                    self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
-                }
-                _ => {}
-            }
+        if let Some(
+            &(p2p::action_type::GO_NEG_REQ
+            | p2p::action_type::GO_NEG_RESP
+            | p2p::action_type::GO_NEG_CONF
+            | p2p::action_type::INVITATION_REQ
+            | p2p::action_type::INVITATION_RESP
+            | p2p::action_type::PROV_DISC_REQ
+            | p2p::action_type::PROV_DISC_RESP),
+        ) = sharing_payload.first()
+        {
+            self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
         }
     }
 
@@ -671,8 +686,9 @@ mod tests {
 
     use ap_actor::SharedKeyStore;
     use netsim_packets::{
-        DataSubType, FrameControl, FrameType, HwsimFrame, Ieee80211, MacAddr, MacAddress,
-        MacHeader3Addr, SequenceControl, management_subtype, nan, p2p, tags,
+        DataSubType, FrameControl, FrameType, HwsimFrame, Ieee80211, Ieee80211ToAp, MacAddr,
+        MacAddress, MacHeader3Addr, SequenceControl, category, management_subtype, nan, p2p,
+        public_action, tags,
     };
     use zerocopy::IntoBytes;
 
@@ -682,14 +698,28 @@ mod tests {
     };
     use crate::{
         DebugArgs,
-        medium::{core::Medium, types::Station, utils::create_hwsim_msg_from_frame},
-        stats::{SystemClock, WifiStats},
+        medium::{
+            core::Medium,
+            types::{Station, TxActivity},
+            utils::create_hwsim_msg_from_frame,
+        },
+        stats::{Clock, SystemClock, WifiStats},
     };
 
     const FREQ_2412: u32 = 2412;
+    const FREQ_2437: u32 = 2437;
     const FREQ_2462: u32 = 2462;
     const CH_1: u8 = 1;
+    const CH_6: u8 = 6;
     const CH_11: u8 = 11;
+    const FC_SUBTYPE_SHIFT: u16 = 4;
+    const FC_TO_DS_BIT: u16 = 0x0100;
+    const FC_PROTECTED_BIT: u16 = 0x4000;
+    const TX_TEST_CLOCK_BASE_MS: u64 = 1_000;
+    const SRC_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
+    const PEER_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x02, 0x00];
+    const HOSTED_BSSID: [u8; 6] = [0x00, 0x13, 0x10, 0x85, 0xfe, 0x01];
+    const BROADCAST_MAC: [u8; 6] = [0xff; 6];
     const INVALID_CH_LOW: u8 = 0;
     const INVALID_CH_HIGH: u8 = 14;
     const LISTEN_CH_ATTR_LEN: u8 = 5;
@@ -702,23 +732,44 @@ mod tests {
 
     fn test_medium() -> Medium {
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(SystemClock));
+        let clock = Arc::new(SystemClock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
-        Medium::new(key_store, wifi_stats, debug)
+        Medium::new(key_store, wifi_stats, clock, debug)
+    }
+
+    fn mgmt_frame_with_addrs(
+        subtype: u8,
+        fc_flags: u16,
+        addr1: [u8; 6],
+        addr3: [u8; 6],
+        body: &[u8],
+    ) -> Ieee80211 {
+        let fc = (u16::from(subtype) << FC_SUBTYPE_SHIFT) | fc_flags;
+        let header = MacHeader3Addr {
+            frame_control: FrameControl::new(fc),
+            duration_id: zerocopy::U16::new(0),
+            addr1: MacAddr::new(addr1),
+            addr2: MacAddr::new(SRC_MAC),
+            addr3: MacAddr::new(addr3),
+            sequence_control: SequenceControl::new(0),
+        };
+        let raw = [header.as_bytes(), body].concat();
+        Ieee80211::decode(&raw).unwrap()
     }
 
     fn mgmt_frame(subtype: u8, body: &[u8]) -> Ieee80211 {
-        let header = MacHeader3Addr {
-            frame_control: FrameControl::new(u16::from(subtype) << 4),
-            duration_id: zerocopy::U16::new(0),
-            addr1: MacAddr::new([0xff; 6]),
-            addr2: MacAddr::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x00]),
-            addr3: MacAddr::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x00]),
-            sequence_control: SequenceControl::new(0),
-        };
-        let mut raw = header.as_bytes().to_vec();
-        raw.extend_from_slice(body);
-        Ieee80211::decode(&raw).unwrap()
+        mgmt_frame_with_addrs(subtype, 0, BROADCAST_MAC, SRC_MAC, body)
+    }
+
+    fn mgmt_frame_to(subtype: u8, fc_flags: u16, dst: [u8; 6], body: &[u8]) -> Ieee80211 {
+        mgmt_frame_with_addrs(subtype, fc_flags, dst, dst, body)
+    }
+
+    fn probe_resp_with_p2p(group_cap: u8) -> Ieee80211 {
+        let fixed = [0u8; MGMT_FIXED_PARAMS_LEN];
+        let ie = p2p_ie(&p2p_cap_attr(group_cap));
+        mgmt_frame_to(management_subtype::PROBE_RESPONSE, 0, PEER_MAC, &[&fixed[..], &ie].concat())
     }
 
     fn mgmt_frame_with_fixed_params(subtype: u8, ies: &[u8]) -> Ieee80211 {
@@ -726,6 +777,43 @@ mod tests {
         let mut fixed_params = [0u8; MGMT_FIXED_PARAMS_LEN];
         fixed_params[1] = 0xFF;
         mgmt_frame(subtype, &[fixed_params.as_slice(), ies].concat())
+    }
+
+    fn public_action_hwsim_frame(
+        fc_flags: u16,
+        addr1: MacAddress,
+        addr3: MacAddress,
+        src: MacAddress,
+        freq: u32,
+    ) -> HwsimFrame {
+        use netsim_packets::{category, public_action};
+
+        let fc = (u16::from(management_subtype::ACTION) << FC_SUBTYPE_SHIFT) | fc_flags;
+        let header = MacHeader3Addr {
+            frame_control: FrameControl::new(fc),
+            duration_id: zerocopy::U16::new(0),
+            addr1: MacAddr::new(addr1.bytes),
+            addr2: MacAddr::new(src.bytes),
+            addr3: MacAddr::new(addr3.bytes),
+            sequence_control: SequenceControl::new(0),
+        };
+        let mut raw = header.as_bytes().to_vec();
+        raw.extend_from_slice(&[category::PUBLIC, public_action::VENDOR_SPECIFIC]);
+        let ieee80211 = Ieee80211::decode(&raw).unwrap();
+        let msg = create_hwsim_msg_from_frame(&ieee80211, &addr1, freq, Some(&src)).unwrap();
+        HwsimFrame::parse(&msg).unwrap()
+    }
+
+    fn setup_medium_with_p2p_action(hosted_bssid: Option<MacAddress>) -> Medium {
+        let mut medium = test_medium();
+        medium.add(1);
+        if let Some(bssid) = hosted_bssid {
+            medium.key_store.add_bssid(bssid);
+        }
+        let client = medium.clients.get_mut(&1).unwrap();
+        client.record_tx(TxActivity::Other, FREQ_2412, TX_TEST_CLOCK_BASE_MS);
+        client.record_tx(TxActivity::P2pAction, FREQ_2462, TX_TEST_CLOCK_BASE_MS);
+        medium
     }
 
     fn wfa_ie(oui_type: u8, attrs: &[u8]) -> Vec<u8> {
@@ -959,5 +1047,222 @@ mod tests {
                 &empty_p2p_ie
             ))
         );
+    }
+
+    #[test]
+    fn test_classify_tx_activity_branches() {
+        let medium = test_medium();
+        let listen_p2p_ie = p2p_ie(&listen_ch_attr(CH_6));
+        let ssid_ie = [tags::SSID, 4, b't', b'e', b's', b't'];
+        let fixed = [0u8; MGMT_FIXED_PARAMS_LEN];
+
+        let data_frame: Ieee80211 = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(DataSubType::Nodata),
+            destination: MacAddress::new(PEER_MAC),
+            source: MacAddress::new(SRC_MAC),
+            bssid: MacAddress::new(PEER_MAC),
+            duration_id: 0,
+            seq_ctrl: 0,
+            qos_ctrl: None,
+            protected: 0,
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: vec![],
+        }
+        .try_into()
+        .unwrap();
+
+        let cases = [
+            ("data_frame", data_frame, TxActivity::Other),
+            (
+                "mcast_probe_req_p2p",
+                mgmt_frame_to(management_subtype::PROBE_REQUEST, 0, BROADCAST_MAC, &listen_p2p_ie),
+                TxActivity::P2pSearchProbe { listen_freq: Some(FREQ_2437) },
+            ),
+            (
+                "mcast_probe_req_scan",
+                mgmt_frame_to(management_subtype::PROBE_REQUEST, 0, BROADCAST_MAC, &ssid_ie),
+                TxActivity::ScanProbe,
+            ),
+            (
+                "unicast_probe_req_p2p",
+                mgmt_frame_to(management_subtype::PROBE_REQUEST, 0, PEER_MAC, &listen_p2p_ie),
+                TxActivity::P2pAction,
+            ),
+            (
+                "unicast_probe_req_non_p2p",
+                mgmt_frame_to(management_subtype::PROBE_REQUEST, 0, PEER_MAC, &ssid_ie),
+                TxActivity::Other,
+            ),
+            (
+                "probe_resp_non_go_p2p",
+                probe_resp_with_p2p(NO_GROUP_CAP),
+                TxActivity::P2pListenProbeResp,
+            ),
+            (
+                "probe_resp_go_p2p",
+                probe_resp_with_p2p(P2P_GROUP_CAP_GROUP_OWNER),
+                TxActivity::Other,
+            ),
+            (
+                "probe_resp_non_p2p",
+                mgmt_frame_to(
+                    management_subtype::PROBE_RESPONSE,
+                    0,
+                    PEER_MAC,
+                    &[&fixed[..], &ssid_ie].concat(),
+                ),
+                TxActivity::Other,
+            ),
+            (
+                "public_action_plaintext",
+                mgmt_frame_to(
+                    management_subtype::ACTION,
+                    0,
+                    PEER_MAC,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::P2pAction,
+            ),
+            (
+                "public_action_protected",
+                mgmt_frame_to(
+                    management_subtype::ACTION,
+                    FC_PROTECTED_BIT,
+                    PEER_MAC,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::Other,
+            ),
+            (
+                "non_public_action",
+                mgmt_frame_to(management_subtype::ACTION, 0, PEER_MAC, &[category::BLOCK_ACK, 0]),
+                TxActivity::Other,
+            ),
+            (
+                "beacon",
+                mgmt_frame_to(management_subtype::BEACON, 0, BROADCAST_MAC, &[]),
+                TxActivity::Other,
+            ),
+        ];
+
+        for (label, frame, expected) in cases {
+            assert_eq!(medium.classify_tx_activity(&frame), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_classify_tx_activity_hosted_ap_branches() {
+        let medium = test_medium();
+        medium.key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
+        let listen_p2p_ie = p2p_ie(&listen_ch_attr(CH_6));
+
+        let tods_data: Ieee80211 = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(DataSubType::QosData),
+            destination: MacAddress::new(PEER_MAC),
+            source: MacAddress::new(SRC_MAC),
+            bssid: MacAddress::new(HOSTED_BSSID),
+            duration_id: 0,
+            seq_ctrl: 0,
+            qos_ctrl: Some([0, 0]),
+            protected: 0,
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: vec![],
+        }
+        .try_into()
+        .unwrap();
+
+        let cases = [
+            ("tods_data_to_hosted_ap", tods_data, TxActivity::HostedAp),
+            (
+                "nontods_mgmt_addr1_hosted_bssid",
+                mgmt_frame_with_addrs(
+                    management_subtype::ACTION,
+                    0,
+                    HOSTED_BSSID,
+                    HOSTED_BSSID,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::HostedAp,
+            ),
+            (
+                "tods_public_action_to_hosted_ap",
+                mgmt_frame_with_addrs(
+                    management_subtype::ACTION,
+                    FC_TO_DS_BIT,
+                    HOSTED_BSSID,
+                    PEER_MAC,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::HostedAp,
+            ),
+            (
+                "broadcast_probe_req_with_hosted_bssid_addr3",
+                mgmt_frame_with_addrs(
+                    management_subtype::PROBE_REQUEST,
+                    0,
+                    BROADCAST_MAC,
+                    HOSTED_BSSID,
+                    &listen_p2p_ie,
+                ),
+                TxActivity::P2pSearchProbe { listen_freq: Some(FREQ_2437) },
+            ),
+            (
+                "intrabss_public_action_with_hosted_bssid_addr3",
+                mgmt_frame_with_addrs(
+                    management_subtype::ACTION,
+                    0,
+                    PEER_MAC,
+                    HOSTED_BSSID,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::P2pAction,
+            ),
+        ];
+
+        for (label, frame, expected) in cases {
+            assert_eq!(medium.classify_tx_activity(&frame), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_ack_frame_hosted_ap_tods_nack_preserves_p2p_action() {
+        let src = MacAddress::new(SRC_MAC);
+        let hosted_bssid = MacAddress::new(HOSTED_BSSID);
+        let peer_dst = MacAddress::new(PEER_MAC);
+        let mut medium = setup_medium_with_p2p_action(Some(hosted_bssid));
+
+        let frame = public_action_hwsim_frame(FC_TO_DS_BIT, hosted_bssid, peer_dst, src, FREQ_2412);
+        let mut out_queue = Vec::new();
+        medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
+
+        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
+        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
+    }
+
+    #[test]
+    fn test_ack_frame_nack_without_freq_preserves_p2p_action() {
+        let src = MacAddress::new(SRC_MAC);
+        let peer_dst = MacAddress::new(PEER_MAC);
+        let mut medium = setup_medium_with_p2p_action(None);
+
+        let mut frame = public_action_hwsim_frame(0, peer_dst, peer_dst, src, FREQ_2412);
+        frame.attrs.freq = None;
+        let mut out_queue = Vec::new();
+        medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
+
+        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
+        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
     }
 }

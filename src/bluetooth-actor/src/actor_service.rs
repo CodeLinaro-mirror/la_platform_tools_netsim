@@ -15,9 +15,10 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use actor_framework::{ActorService, DynContext};
-use netsim_model::{BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant};
+use device_actor::DeviceClient;
+use netsim_model::{BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant, DeviceId};
 use parking_lot::Mutex;
-use tracing::{info, warn};
+use tracing::{info, instrument::WithSubscriber, warn};
 
 use crate::{
     BluetoothEvent,
@@ -44,7 +45,7 @@ impl ActorService for BluetoothActor {
         &mut self,
         id: Option<Self::Id>,
         params: Self::Create,
-        _ctx: &mut DynContext<Self>,
+        ctx: &mut DynContext<Self>,
     ) -> Result<Self::Id, Self::Error> {
         let chip_id = id.ok_or_else(|| BluetoothError::invalid_arg("missing chip id"))?;
 
@@ -53,11 +54,8 @@ impl ActorService for BluetoothActor {
             .variant
             .as_ref()
             .ok_or_else(|| BluetoothError::invalid_arg("Missing chip variant"))?;
-        let bluetooth = match variant {
-            ChipVariant::Bluetooth(b) => b,
-            _ => {
-                return Err(BluetoothError::invalid_arg("Expected Bluetooth variant"));
-            }
+        let ChipVariant::Bluetooth(bluetooth) = variant else {
+            return Err(BluetoothError::invalid_arg("Expected Bluetooth variant"));
         };
 
         // Validate Scanner constraints: No PacketStream, Must have PacketSink.
@@ -141,7 +139,7 @@ impl ActorService for BluetoothActor {
 
         // 1. Register Stream
         if let Some(stream) = params.packet_stream {
-            _ctx.add_stream(chip_id, Box::pin(stream));
+            ctx.add_stream(chip_id, Box::pin(stream));
         }
 
         // 2. Setup Sink and Callbacks
@@ -155,7 +153,14 @@ impl ActorService for BluetoothActor {
 
             // Spawn the sink task which forwards packets from the channel to the sink.
             let sink_id = chip_id;
-            _ctx.spawn(sink_id, Box::pin(crate::hci_callbacks::sink_loop(sink, rx, sink_id)));
+            let device_client = self.device_client.clone();
+            ctx.spawn(
+                sink_id,
+                Box::pin(
+                    crate::hci_callbacks::sink_loop(sink, rx, sink_id, device_client)
+                        .with_current_subscriber(),
+                ),
+            );
 
             if let BluetoothMode::Sniffer(_) = &mode {
                 HciCallbacks::with_ll(chip_id, tx)
@@ -184,13 +189,13 @@ impl ActorService for BluetoothActor {
                 }
             }
             BluetoothMode::Device(params) => {
-                crate::device::create(&self.rootcanal, chip_id, params)?
+                crate::device::create(&self.rootcanal, chip_id, params)?;
             }
             BluetoothMode::Scanner(params) => {
-                crate::scanner::create(&self.rootcanal, chip_id, params)?
+                crate::scanner::create(&self.rootcanal, chip_id, params)?;
             }
             BluetoothMode::Sniffer(params) => {
-                crate::sniffer::create(&self.rootcanal, chip_id, params)?
+                crate::sniffer::create(&self.rootcanal, chip_id, params)?;
             }
         }
         if let Some(netsim_model::ChipVariant::Bluetooth(ref mut bluetooth)) = chip.variant {
@@ -264,13 +269,16 @@ impl ActorService for BluetoothActor {
     async fn handle_delete(
         &mut self,
         id: Self::Id,
-        _ctx: &mut DynContext<Self>,
+        ctx: &mut DynContext<Self>,
     ) -> Result<(), Self::Error> {
         let chip_to_delete = {
             let mut chips = self.chips.write();
             chips.remove(&id)
         };
         if let Some(chip) = chip_to_delete {
+            ctx.abort(id);
+            ctx.remove_stream(id);
+
             let chip_id = ChipId(chip.id);
             let device_id = chip.device_id;
 
@@ -299,10 +307,10 @@ impl ActorService for BluetoothActor {
     async fn handle_action(
         &mut self,
         _id: Option<Self::Id>,
-        _action: Self::Action,
+        action: Self::Action,
         _ctx: &mut DynContext<Self>,
     ) -> Result<Self::ActionResult, Self::Error> {
-        match _action {
+        match action {
             BluetoothAction::Reset { id } => {
                 info!("Resetting Bluetooth chip {id}");
                 let _ = self.rootcanal.clear_stats(id.0);
@@ -355,7 +363,7 @@ impl ActorService for BluetoothActor {
                         // BLE Stats
                         let mut radio_stats = netsim_model::NetsimRadioStats::default();
                         radio_stats.id = id.0;
-                        radio_stats.name = name.clone();
+                        radio_stats.name.clone_from(&name);
                         radio_stats.kind = netsim_model::RadioKind::BluetoothLowEnergy;
                         radio_stats.tx_count = stats.ll_packets_out_ble;
                         radio_stats.rx_count = stats.ll_packets_in_ble;
@@ -395,16 +403,24 @@ impl ActorService for BluetoothActor {
     }
 }
 
+async fn sync_device_name_once(dc: DeviceClient, device_id: DeviceId, name: String) {
+    let update = netsim_model::DeviceUpdate { name: Some(name), ..Default::default() };
+    if let Err(error) = dc.update(device_id, update).await
+        && !dc.is_expected_teardown_error(&error)
+    {
+        warn!(
+            ?error,
+            code = crate::err::Code::SyncDeviceNameFailed as u32,
+            "Failed to sync device name for device {device_id}"
+        );
+    }
+}
+
 impl BluetoothActor {
     /// Asynchronously synchronize the device name to match the chip name.
-    fn sync_device_name(&self, device_id: netsim_model::DeviceId, name: String) {
+    fn sync_device_name(&self, device_id: DeviceId, name: String) {
         let dc = self.device_client.clone();
-        tokio::spawn(async move {
-            let update = netsim_model::DeviceUpdate { name: Some(name), ..Default::default() };
-            if let Err(error) = dc.update(device_id, update).await {
-                warn!(?error, "Failed to sync device name for device {}", device_id);
-            }
-        });
+        tokio::spawn(sync_device_name_once(dc, device_id, name).with_current_subscriber());
     }
 
     /// Serializes the chip's Bluetooth controller properties and applies them to RootCanal.
@@ -426,16 +442,18 @@ impl BluetoothActor {
 
 #[cfg(test)]
 mod tests {
-    use actor_framework::ResourceClient;
-    use device_actor::client::DeviceClient;
+    use actor_framework::{ResourceClient, ResourceRequest};
+    use common::util::netsim_logger::isolated_error_stats;
+    use device_actor::DeviceError;
     use netsim_model::{
         AdvertiseData, AdvertiseSettings, AdvertiseSettingsUpdate, BeaconParams, BleBeacon,
         BleBeaconUpdate, BluetoothUpdate, ChipClient, ChipCreate, ChipUpdate, ChipVariantUpdate,
-        DeviceId, TxPower,
+        TxPower,
     };
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::err::Code;
 
     #[tokio::test]
     async fn test_beacon_lifecycle_update_reset_delete() {
@@ -504,5 +522,69 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         client.reset(id).await.expect("reset beacon");
         client.delete(id).await.expect("delete beacon");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sync_device_name_failed_records_error_stat() {
+        let (table, _guard) = isolated_error_stats();
+        let (device_tx, device_rx) = mpsc::channel(1);
+        drop(device_rx);
+        let device_client = DeviceClient::new(Box::new(ResourceClient::new(device_tx)));
+
+        sync_device_name_once(device_client, DeviceId(1), "Beacon-1".to_string()).await;
+
+        assert_eq!(table.snapshot(), vec![(Code::SyncDeviceNameFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sync_device_name_device_not_found_suppressed() {
+        let (table, _guard) = isolated_error_stats();
+        let (device_tx, mut device_rx) = mpsc::channel(1);
+        let device_client = DeviceClient::new(Box::new(ResourceClient::new(device_tx)));
+        tokio::spawn(async move {
+            if let Some(ResourceRequest::Update { respond_to, .. }) = device_rx.recv().await {
+                let _ = respond_to.send(Err(DeviceError::DeviceNotFound("1".to_string())));
+            }
+        });
+
+        sync_device_name_once(device_client, DeviceId(1), "Beacon-1".to_string()).await;
+
+        assert_eq!(table.snapshot(), vec![]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sync_device_name_shutdown_actor_closed_suppressed() {
+        let (table, _guard) = isolated_error_stats();
+        let (device_tx, device_rx) = mpsc::channel(1);
+        drop(device_rx);
+        let device_client = DeviceClient::new(Box::new(ResourceClient::new(device_tx)));
+        let _ = device_client.shutdown().await;
+
+        sync_device_name_once(device_client, DeviceId(1), "Beacon-1".to_string()).await;
+
+        assert_eq!(table.snapshot(), vec![]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sync_device_name_shutdown_actor_dropped_suppressed() {
+        let (table, _guard) = isolated_error_stats();
+        let (device_tx, mut device_rx) = mpsc::channel(1);
+        let device_client = DeviceClient::new(Box::new(ResourceClient::new(device_tx)));
+        tokio::spawn(async move {
+            while let Some(req) = device_rx.recv().await {
+                match req {
+                    ResourceRequest::Shutdown { respond_to } => {
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    ResourceRequest::Update { .. } => break,
+                    _ => {}
+                }
+            }
+        });
+        let _ = device_client.shutdown().await;
+
+        sync_device_name_once(device_client, DeviceId(1), "Beacon-1".to_string()).await;
+
+        assert_eq!(table.snapshot(), vec![]);
     }
 }

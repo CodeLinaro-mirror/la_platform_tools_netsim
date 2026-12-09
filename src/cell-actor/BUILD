@@ -21,7 +21,7 @@ DEPS = [
     "//src/device-actor",
     "//src/device-api",
     "//src/model",
-    "//src/modem-rs",
+    "//src/hayes",
     "//src/slirp-actor",
     "@tokio",
     "@tracing",
@@ -37,10 +37,12 @@ netsim_rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_name = "cell_actor",
     edition = "2024",
+    pedantic_clippy = True,
     proc_macro_deps = [
         "@async-trait",
     ],
     test_deps = [
+        "//src/testing",
         "@tracing-subscriber",
     ],
     deps = DEPS,

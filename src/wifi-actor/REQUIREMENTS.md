@@ -208,11 +208,36 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   `HWSIM_ATTR_RX_RATE`, `HWSIM_ATTR_SIGNAL`, `HWSIM_ATTR_COOKIE`,
   `HWSIM_ATTR_TX_INFO`, `HWSIM_ATTR_TX_INFO_FLAGS`) and decoding the embedded
   IEEE 802.11 header (`Ieee80211`).
-- **RQ-HWSIM-02 (Immediate TX Info Acknowledgment)**: For every valid incoming
+- **RQ-HWSIM-02 (Conditional TX Info Acknowledgment)**: For every valid incoming
   `HwsimMsg` frame, the system shall construct and enqueue an immediate
   `HwsimCmd::TxInfoFrame` acknowledgment (`ack_frame`) back to the transmitting
-  chip with `HWSIM_TX_STAT_ACK` set and the first TX rate count populated, and
-  increment the sender's TX counter.
+  chip with the first TX rate count populated and increment the sender's TX
+  counter. `HWSIM_TX_STAT_ACK` shall be set only when one of the following
+  conditions holds:
+  - The frame is routed to an AP or Slirp gateway (`InfraTarget::Ap` or
+    `InfraTarget::Slirp`) or is a hosted-AP `ToDS` NoData frame from an enabled
+    client.
+  - The frame is multicast/broadcast from an enabled client.
+  - The frame is `ToDS` infrastructure traffic whose BSSID is a hosted AP
+    (`via_infra_ap && ieee80211.is_to_ap()`) and delivered to an enabled peer.
+  - The frame is a non-flooded (or single-target) unicast frame delivered to an
+    enabled peer whose active frequency matches `HWSIM_ATTR_FREQ`.
+
+  Peer reachability evaluates timed frequency windows in priority order
+  (`scan > p2p_action > p2p_listen > radio_freq`) with bounded TTLs:
+  - `80` ms for scan and non-channel-11 P2P search probes.
+  - `308` ms for `p2p_find` channel-11 (`2462` MHz) Search probes.
+  - `500` ms for Public Action frames (P2P, GAS, FTM, NAN, DPP) and unicast
+    P2P Probe Requests.
+  - `1,000` ms for standalone non-GO P2P Probe Responses.
+
+  Once an unassociated client records any timed activity without a home
+  `radio_freq`, expired timed windows fall back to unreachable (`Idle`) rather
+  than wildcard-ACKing. Hosted-AP transmissions update `radio_freq` and clear
+  any `scan` window without clearing active P2P windows. A NACKed P2P Action
+  transmission (any Public Action frame or unicast P2P Probe Request carrying
+  `HWSIM_ATTR_FREQ`) clears `p2p_action` so any unexpired `p2p_listen` window
+  remains active; other NACKed frames leave `p2p_action` intact.
 - **RQ-HWSIM-03 (Outbound `HwsimMsg` Encapsulation)**: When delivering an IEEE
   802.11 frame to a target station, the system shall encapsulate it into a
   `HwsimCmd::Frame` message populated with `HWSIM_ATTR_ADDR_RECEIVER` (set to
@@ -310,13 +335,26 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
 ### 4.6 Ranging: FTM & PMSR
 
 - **RQ-RNG-01 (IEEE 802.11mc FTM Action Frame Ranging)**: When a station
-  transmits a Public Action `FTM_REQUEST` frame (`category::PUBLIC`,
-  `public_action::FTM_REQUEST`) to a known peer station MAC, `WifiActor` shall
-  intercept the request, compute the 3D Euclidean distance between the
-  initiator and responder chip positions (`pose.position`), calculate
-  `RTT = 2 * (distance / c)` in picoseconds, and enqueue two `FINE_TIMING_MEASUREMENT`
-  Action response frames (an initial zero-timestamp frame followed by a
-  measurement frame carrying 48-bit TOD/TOA timestamps).
+  transmits a valid Public Action `FTM_REQUEST` frame (`category::PUBLIC`,
+  `public_action::FTM_REQUEST`, non-truncated `FtmRequest` body) to a known
+  peer station MAC:
+  - If either the initiator or responder chip is disabled, or the responder is
+    not reachable on the request's `HWSIM_ATTR_FREQ`
+    (`Medium::is_client_reachable_on_freq`), `WifiActor` returns an
+    unacknowledged `TxInfoFrame` (NACK) and emits no FTM response frames.
+  - If both chips are enabled, the responder is reachable on `HWSIM_ATTR_FREQ`,
+    and `trigger == 0`, `WifiActor` acknowledges the request (`TxInfoFrame`
+    ACK) and terminates the burst with no response frames.
+  - If both chips are enabled, the responder is reachable on `HWSIM_ATTR_FREQ`,
+    and `trigger != 0`, `WifiActor` acknowledges the request, computes the 3D
+    Euclidean distance (`f64`) and one-way time of flight (`distance / c`)
+    between the chip positions (`pose.position`), builds two
+    `FINE_TIMING_MEASUREMENT` Action frames via
+    `netsim_packets::build_ftm_response_frames` (an initial frame with
+    `dialog_token = 1`, `follow_up = 0`, zero timestamps, followed by a
+    measurement frame with `dialog_token = 0`, `follow_up = 1`, and 48-bit
+    `TOD`/`TOA` in 1 ps units encoding `TOA - TOD = 2 * ToF + SIFS`), and
+    delivers them to the initiator as `HwsimMsg` frames (`Medium::transmit_from_infra`).
 - **RQ-RNG-02 (`mac80211_hwsim` PMSR Command Ranging)**: When a guest sends a
   `HwsimCmd::StartPmsr` command (`HWSIM_CMD_START_PMSR`), `WifiActor` shall
   intercept it on the fast path before medium resolution, compute the distance
@@ -386,8 +424,10 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `slirp_dual_mapping_test.rs`: Dual MAC registration (`Addr2` and
     `hwsim_addr`) ensuring Slirp downlink frames addressed to `hwsim_addr` are
     not dropped (`test_slirp_does_not_drop_with_dual_mapping`).
-  - `ftm_test.rs`: IEEE 802.11mc FTM request parsing, 3D distance/RTT
-    calculation, and two-frame FTM response generation (`test_handle_ftm_request`).
+  - `ftm_test.rs`: Station-to-station FTM interception, `HwsimMsg` response
+    delivery with SIFS turnaround, `Trigger = 0` burst termination,
+    disabled-initiator/responder and off-channel peer NACK handling,
+    non-management frame filtering, and non-finite position clamping.
   - `pmsr_test.rs`: `HWSIM_CMD_START_PMSR` interception and
     `HWSIM_CMD_REPORT_PMSR` Netlink response verification
     (`test_pmsr_interception`).
@@ -401,6 +441,9 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `src/mdns_forwarder.rs`: IPv4 header checksum calculation
     (`test_ipv4_header_checksum_calculation`) and Ethernet/IPv4/UDP mDNS frame
     synthesis (`test_create_mdns_frame`).
+  - `src/ftm.rs`: Truncated Action/FTM request rejection, `f64` Euclidean
+    distance and ToF calculation, zero/non-finite distance clamping, and
+    `FtmInvalidDistance` error telemetry.
   - `src/pmsr.rs`: `handle_start_pmsr` response generation and missing-peer
     handling (`test_handle_start_pmsr`).
   - `src/tap_gateway.rs` (Linux): Single vs. range-pool config parsing,
@@ -417,7 +460,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-LIFE-04** | Chip Reset | `src/medium/core.rs::test_p2p_telemetry_counters` (`Medium::reset`) | `bdd/wifi/WifiManager/wifi_state.feature` | **Partial** (`Medium::reset` tested; `WifiClient::reset` actor path untested) |
 | **RQ-LIFE-05** | Chip Deletion & Disconnect Notification | `lifecycle_test.rs::test_delete_chip`, `lifecycle_test.rs::test_sink_closure_notification`, `lifecycle_test.rs::test_broken_sink_map_err_disconnect_removes_chip_without_panic`, `mod.rs::test_full_lifecycle_and_messaging` | `bdd/wifi/WifiManager/wifi_state.feature` | **Full** |
 | **RQ-HWSIM-01** | `HwsimMsg` Validation & Parsing | `stats_test.rs::test_client_error_stat`, `packet_routing_test.rs::test_p2p_wifi_direct_flow` | `epics/wifi.md` | **Full** |
-| **RQ-HWSIM-02** | Immediate `TxInfoFrame` Ack | `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `stats_test.rs::test_tx_error_stat` | `epics/wifi.md` | **Full** |
+| **RQ-HWSIM-02** | Conditional `TxInfoFrame` Ack | `packet_routing_test.rs::test_hwsim_tx_stat_ack_conditional`, `packet_routing_test.rs::test_p2p_action_survives_hosted_ap_traffic_within_ttl`, `packet_routing_test.rs::test_hosted_ap_tods_reflection_acks_during_peer_p2p_listen`, `packet_routing_test.rs::test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer`, `packet_routing_test.rs::test_non_p2p_hw_scan_clears_listen_and_expires_to_radio_freq`, `packet_routing_test.rs::test_non_go_p2p_probe_response_listen_expires_after_1000ms`, `packet_routing_test.rs::test_nacked_p2p_action_restores_unexpired_listen_then_expires`, `packet_routing_test.rs::test_p2p_go_probe_response_clears_listen`, `src/medium/tx.rs::test_classify_tx_activity_branches`, `src/medium/tx.rs::test_classify_tx_activity_hosted_ap_branches`, `src/medium/types.rs::test_unassociated_client_is_unreachable_after_timed_window_expires`, `src/medium/types.rs::test_record_tx_hosted_ap_updates_radio_freq_without_clearing_p2p_windows`, `src/medium/types.rs::test_record_tx_hosted_ap_clears_scan_window`, `src/medium/tx.rs::test_ack_frame_hosted_ap_tods_nack_preserves_p2p_action`, `src/medium/tx.rs::test_ack_frame_nack_without_freq_preserves_p2p_action`, `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `stats_test.rs::test_tx_error_stat` | `epics/wifi.md` | **Full** |
 | **RQ-HWSIM-03** | Outbound `HwsimMsg` Encapsulation | `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `packet_routing_test.rs::test_infra_flow_real` | `epics/wifi.md` | **Full** |
 | **RQ-MED-01** | Station Learning & Dual MAC Mapping | `slirp_dual_mapping_test.rs::test_slirp_does_not_drop_with_dual_mapping` | `bdd/wifi/WifiManager/wifi_ap.feature` | **Full** |
 | **RQ-MED-02** | WPA2/WPA3 Decryption & Re-Encryption | `packet_routing_test.rs::test_secure_network_dhcp_broadcast`, `packet_routing_test.rs::test_dhcp_m2u_race_condition`, `packet_routing_test.rs::test_secure_ap_beacons_remain_plaintext`, `packet_routing_test.rs::test_secure_ap_probe_responses_remain_plaintext` | `bdd/wifi/WifiManager/wifi_auth.feature` (`REQ-WIFI-03`, `REQ-WIFI-04`) | **Full** |
@@ -431,8 +474,8 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-GW-03** | `TapGateway` Single & Pool Allocation | `src/tap_gateway.rs::test_new_config_parsing`, `test_format_name`, `test_allocate_next_tap`, `test_allocate_exhausted_pool`, `test_allocate_single_mode` | `N/A` | **Full** |
 | **RQ-GW-04** | `TapGateway` `/dev/net/tun` Data Plane | `tests/veth_test.rs::test_udp_guest_to_host` (currently disabled in `tests/mod.rs`) | `bdd/performance/gateway_performance.feature` | **Gap** (Requires `CAP_NET_ADMIN` / root privileges) |
 | **RQ-MDNS-01** | Host Multicast Socket Subscription | `N/A` (Live UDP multicast socket loop in `run_mdns_forwarder`) | `bdd/network_services/forward_host_mdns.feature` | **Partial** (Covered by E2E BDD scenario) |
-| **RQ-MDNS-02** | Host mDNS Frame Synthesis & 802.11 Injection | `src/mdns_forwarder.rs::test_ipv4_header_checksum_calculation`, `test_create_mdns_frame`, `packet_routing_test.rs::test_mdns_discovery_flow` | `bdd/network_services/forward_host_mdns.feature`, `bdd/wifi/NsdManager/wifi_service_discovery.feature` | **Partial** (Frame synthesis tested; `on_typed_stream` 802.3-to-802.11 bridge has implementation gap) |
-| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `ftm_test.rs::test_handle_ftm_request`, `ftm_test.rs::test_wifi_actor_ftm_request_interception`, `ftm_test.rs::test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype` | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
+| **RQ-MDNS-02** | Host mDNS Frame Synthesis & 802.11 Injection | `src/mdns_forwarder.rs::test_create_mdns_frame`, `test_mdns_forwarder_isolates_container_source_ip_to_slirp_gateway`, `src/lifecycle.rs::test_on_typed_stream_mdns_without_ap_drops_cleanly`, `test_on_typed_stream_mdns_malformed_packet_records_error_stat`, `packet_routing_test.rs::test_host_mdns_forwarded_to_open_ap_station`, `test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk` | `bdd/network_services/forward_host_mdns.feature`, `bdd/wifi/NsdManager/wifi_service_discovery.feature` | **Full** |
+| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `src/ftm.rs` unit tests, `ftm_test.rs` (`test_handle_ftm_request`, `test_wifi_actor_ftm_request_interception`, `test_ftm_request_peer_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_initiator_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_off_channel_peer_nacks_and_drops_responses`, `test_ftm_request_trigger_zero_acks_without_responses`, `test_ftm_request_rtt_scales_with_distance`, `test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype`) | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
 | **RQ-RNG-02** | `mac80211_hwsim` PMSR Command Ranging | `pmsr_test.rs::test_pmsr_interception`, `src/pmsr.rs::test_handle_start_pmsr` | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
 | **RQ-OBS-01** | Per-Chip Radio Statistics (`GetStatistics`) | `stats_test.rs::test_p2p_telemetry_in_routing`, `src/medium/core.rs::test_p2p_telemetry_counters` | `bdd/core/netsim_observables.feature`, `bdd/core/observables.feature` | **Full** |
 | **RQ-OBS-02** | Global IPC, Error & Frame Counters | `stats_test.rs::test_client_error_stat`, `test_tx_error_stat`, `test_hostapd_and_network_tx_stats` | `bdd/core/netsim_observables.feature` | **Full** |
@@ -447,13 +490,6 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   requires `CAP_NET_ADMIN` privileges unavailable in unprivileged hermetic test
   sandboxes. Only the pure configuration and pool-allocation logic in
   `tap_gateway.rs` runs in standard unit tests.
-- **RQ-MDNS-02 (Host mDNS 802.3-to-802.11 Dispatch in `on_typed_stream`)**:
-  `run_mdns_forwarder` in `src/mdns_forwarder.rs` synthesizes an IEEE 802.3
-  Ethernet frame on `MDNS_SUBSCRIPTION_ID`, but `on_typed_stream` in
-  `src/lifecycle.rs` currently dispatches both `AP_SUBSCRIPTION_ID` and
-  `MDNS_SUBSCRIPTION_ID` to `process_ap_packet`, which increments
-  `hostapd_frames_rx` and passes the raw bytes to `Medium::transmit_from_infra`
-  (expecting an IEEE 802.11 frame) instead of `Medium::process_ieee8023_response`.
 - **RQ-LIFE-02 & RQ-LIFE-04 (`WifiClient::reset` and `handle_list` Actor Round-Trip)**:
   While `Medium::reset` is unit-tested in `src/medium/core.rs`, there is no
   integration test in `lifecycle_test.rs` exercising `WifiClient::reset`

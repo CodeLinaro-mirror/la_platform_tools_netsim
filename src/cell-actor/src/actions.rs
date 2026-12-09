@@ -32,6 +32,7 @@ pub enum CellAction {
     SetSimStatus { present: bool },
     SetNetworkTechnology { tech: RadioTechnology },
     SetOperator { operator: String },
+    SetPhoneNumber { number: String },
 }
 
 impl CellAction {
@@ -40,7 +41,7 @@ impl CellAction {
     /// It rejects double quotes, strips the separators ` `, `-`, `(`, `)`,
     /// and `.`, then applies strict 3GPP phone number validation.
     fn is_valid_phone_number(s: &str) -> bool {
-        modem_rs::PhoneNumber::parse_formatted(s).is_ok()
+        hayes::PhoneNumber::parse_formatted(s).is_ok()
     }
 
     /// Validates whether an SMS sender identifier contains only allowed characters.
@@ -142,7 +143,7 @@ mod tests {
         let valid_sms = CellAction::ReceiveSms { sender: "12345".into(), text: "Hello".into() };
         assert!(valid_sms.validate().is_ok());
 
-        let invalid_sms = CellAction::ReceiveSms { sender: "".into(), text: "Hello".into() };
+        let invalid_sms = CellAction::ReceiveSms { sender: String::new(), text: "Hello".into() };
         assert!(invalid_sms.validate().is_err());
 
         let valid_pdu = CellAction::ReceivePdu { pdu: "ABCD".into() };

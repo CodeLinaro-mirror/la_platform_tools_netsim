@@ -35,6 +35,8 @@ use netsim_model::{ChipId, ChipKind, PacketSink, PacketStream};
 use netsim_proto::protobuf::Enum;
 use tracing::warn;
 
+use crate::err;
+
 #[derive(Debug)]
 pub(crate) struct StreamStats {
     /// Total packets transmitted by the chip (RX from transport perspective)
@@ -82,11 +84,8 @@ pub(crate) async fn create_capture_and_wrap_streams(
     let enabled_flag = Arc::new(AtomicBool::new(false));
 
     if let Some(client) = &capture_client {
-        let capture_create = CaptureCreate {
-            chip_kind,
-            device_name: device_name.to_string(),
-            enabled_flag: enabled_flag.clone(),
-        };
+        let capture_create =
+            CaptureCreate { chip_kind, device_name, enabled_flag: enabled_flag.clone() };
         let _ = client.create_capture(chip_id, capture_create).await;
     }
 
@@ -103,7 +102,12 @@ pub(crate) async fn create_capture_and_wrap_streams(
                         sender = Some(s);
                     }
                     Err(error) => {
-                        warn!(%error, "Failed to start capture for chip {}", chip_id);
+                        warn!(
+                            code = err::Code::CaptureStartFailed as u32,
+                            %error,
+                            "Failed to start capture for chip {}",
+                            chip_id
+                        );
                     }
                 }
             }
@@ -129,7 +133,7 @@ pub(crate) async fn create_capture_and_wrap_streams(
             let out_stream: PacketStream =
                 Box::new(wrapped_stream.filter_map(|item| futures::future::ready(Some(item))));
 
-            let out_sink: PacketSink = Box::pin(wrapped_sink.sink_map_err(std::io::Error::other));
+            let out_sink: PacketSink = Box::pin(wrapped_sink);
 
             (Some(out_stream), Some(out_sink), Some(stats))
         }
@@ -171,8 +175,8 @@ pub(crate) fn distribute_stream_stats(
         // Distribute TX bytes proportional to TX counts
         for stat in radio_stats_list.iter_mut() {
             if stat.tx_bytes == 0 {
-                stat.tx_bytes = (stream_tx_bytes as u128 * stat.tx_count as u128
-                    / total_tx_count as u128) as u64;
+                stat.tx_bytes = (u128::from(stream_tx_bytes) * u128::from(stat.tx_count)
+                    / u128::from(total_tx_count)) as u64;
             }
         }
     } else if stream_tx_count > 0 {
@@ -193,8 +197,8 @@ pub(crate) fn distribute_stream_stats(
         // Distribute RX bytes proportional to RX counts
         for stat in radio_stats_list.iter_mut() {
             if stat.rx_bytes == 0 {
-                stat.rx_bytes = (stream_rx_bytes as u128 * stat.rx_count as u128
-                    / total_rx_count as u128) as u64;
+                stat.rx_bytes = (u128::from(stream_rx_bytes) * u128::from(stat.rx_count)
+                    / u128::from(total_rx_count)) as u64;
             }
         }
     } else if stream_rx_count > 0 {
@@ -283,7 +287,7 @@ pub(crate) fn stream_to_model_stats(
 ) -> netsim_model::NetsimRadioStats {
     let mut stats = netsim_model::NetsimRadioStats::default();
     stats.id = device_id;
-    stats.name = "".to_string(); // or derive from kind?
+    stats.name = String::new(); // or derive from kind?
     stats.kind = kind;
     stats.duration_secs = duration_secs;
     stats.tx_count = stream_stats.rx_packets.load(Ordering::Relaxed);
@@ -368,5 +372,99 @@ mod tests {
             netsim_proto::stats::invalid_packet::Reason::UNKNOWN
         );
         assert_eq!(proto_stats.invalid_packets[4].description(), "Unknown error");
+    }
+
+    #[tokio::test]
+    async fn test_create_capture_and_wrap_streams_preserves_sink_error_kind_without_panic() {
+        let (in_stream, _tx) = netsim_testing::mock_stream();
+        let in_sink: PacketSink = Box::pin(netsim_testing::DisconnectedSink);
+
+        let (_, out_sink, _) = create_capture_and_wrap_streams(
+            None,
+            ChipId(7),
+            ChipKind::WIFI,
+            "test-device".to_string(),
+            Some(in_stream),
+            Some(in_sink),
+        )
+        .await;
+        let mut out_sink = out_sink.expect("wrapped sink should be present");
+
+        let send_err = out_sink
+            .send(Bytes::from_static(b"pkt"))
+            .await
+            .expect_err("send should fail on disconnected sink");
+        assert_eq!(send_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let close_err = out_sink.close().await.expect_err("close should fail on disconnected sink");
+        assert_eq!(close_err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn test_create_capture_and_wrap_streams_forwards_packets_and_clean_close() {
+        let (in_stream, _tx) = netsim_testing::mock_stream();
+        let (in_sink, mut sink_rx) = netsim_testing::mock_sink();
+
+        let (_, out_sink, stats) = create_capture_and_wrap_streams(
+            None,
+            ChipId(7),
+            ChipKind::WIFI,
+            "test-device".to_string(),
+            Some(in_stream),
+            Some(in_sink),
+        )
+        .await;
+        let mut out_sink = out_sink.expect("wrapped sink should be present");
+        let stats = stats.expect("stream stats should be present");
+
+        out_sink.send(Bytes::from_static(b"hello")).await.expect("send should succeed");
+        assert_eq!(sink_rx.recv().await, Some(b"hello".to_vec()));
+        assert_eq!(stats.tx_packets.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.tx_bytes.load(Ordering::Relaxed), 5);
+        out_sink.close().await.expect("close should succeed");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_create_capture_and_wrap_streams_packet_sender_error_records_code() {
+        use std::{future::Future, pin::Pin, time::SystemTime};
+
+        use capture_api::Direction;
+        use netsim_model::ClientError;
+        use tokio::sync::mpsc::UnboundedSender;
+
+        type PacketChan = UnboundedSender<(SystemTime, Direction, Bytes)>;
+        type Fut<'b, T> = Pin<Box<dyn Future<Output = Result<T, ClientError>> + Send + 'b>>;
+        struct FailingCaptureSender;
+        impl CaptureSender for FailingCaptureSender {
+            fn create_capture<'a, 'b>(&'a self, _: ChipId, _: CaptureCreate) -> Fut<'b, ()>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn packet_sender<'a, 'b>(&'a self, _: ChipId) -> Fut<'b, PacketChan>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(ClientError::Send("capture closed".into())) })
+            }
+        }
+
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let stream: PacketStream = Box::new(futures::stream::empty());
+        let sink: PacketSink = Box::pin(futures::sink::drain().sink_map_err(|e| match e {}));
+        let (wrapped_stream, wrapped_sink, stats) = create_capture_and_wrap_streams(
+            Some(Arc::new(FailingCaptureSender)),
+            ChipId(7),
+            ChipKind::BLUETOOTH,
+            "dev-7".into(),
+            Some(stream),
+            Some(sink),
+        )
+        .await;
+        assert!(wrapped_stream.is_some() && wrapped_sink.is_some() && stats.is_some());
+        assert_eq!(table.snapshot(), vec![(err::Code::CaptureStartFailed as u32, 1)]);
     }
 }

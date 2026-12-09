@@ -197,12 +197,11 @@ impl ControllerImpl {
     /// Receives an HCI packet from the host.
     pub(crate) fn receive_hci(&self, data: Bytes) {
         self.hci_commands_in.fetch_add(1, Ordering::Relaxed);
-        let (&first, payload) = match data.as_ref() {
-            [first, rest @ ..] => (first, rest),
-            [] => return,
+        let [first, payload @ ..] = data.as_ref() else {
+            return;
         };
         let controller = self.controller.lock();
-        let idc = first as c_int;
+        let idc = c_int::from(*first);
         // SAFETY: The `controller.0` pointer is guaranteed to be valid
         // as long as `self` exists. `payload` is a valid slice, and we provide its
         // length to ensure the C++ side does not read out of bounds.
@@ -212,26 +211,23 @@ impl ControllerImpl {
                 idc,
                 payload.as_ptr(),
                 payload.len() as ffi::size_t,
-            )
-        };
+            );
+        }
     }
 
     /// Receives a link layer packet from a peer.
     pub(crate) fn receive_ll(&self, data: &[u8], phy: Phy, rssi: i32) {
         self.ll_packets_in.fetch_add(1, Ordering::Relaxed);
         let is_p2p = netsim_packets::link_layer::fast_inspect_p2p_payload(data);
-        match phy {
-            Phy::LowEnergy => {
-                self.ll_packets_in_ble.fetch_add(1, Ordering::Relaxed);
-                if is_p2p {
-                    self.ble_p2p_rx_count.fetch_add(1, Ordering::Relaxed);
-                }
+        if phy == Phy::LowEnergy {
+            self.ll_packets_in_ble.fetch_add(1, Ordering::Relaxed);
+            if is_p2p {
+                self.ble_p2p_rx_count.fetch_add(1, Ordering::Relaxed);
             }
-            _ => {
-                self.ll_packets_in_classic.fetch_add(1, Ordering::Relaxed);
-                if is_p2p {
-                    self.classic_p2p_rx_count.fetch_add(1, Ordering::Relaxed);
-                }
+        } else {
+            self.ll_packets_in_classic.fetch_add(1, Ordering::Relaxed);
+            if is_p2p {
+                self.classic_p2p_rx_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         let controller = self.controller.lock();
@@ -245,8 +241,8 @@ impl ControllerImpl {
                 data.len() as ffi::size_t,
                 phy as c_int,
                 rssi,
-            )
-        };
+            );
+        }
     }
 
     /// Reconfigures the controller with new properties.
@@ -436,7 +432,11 @@ extern "C" fn send_ll_trampoline(
         let phy = match Phy::try_from(phy) {
             Ok(phy) => phy,
             Err(error) => {
-                warn!(%error, "Unknown PHY");
+                warn!(
+                    code = crate::err::Code::UnknownPhy as u32,
+                    %error,
+                    "Unknown PHY"
+                );
                 return;
             }
         };
@@ -445,18 +445,15 @@ extern "C" fn send_ll_trampoline(
         let data_slice = unsafe { std::slice::from_raw_parts(data, data_len as ffi::size_t) };
         controller.ll_packets_out.fetch_add(1, Ordering::Relaxed);
         let is_p2p = netsim_packets::link_layer::fast_inspect_p2p_payload(data_slice);
-        match phy {
-            Phy::LowEnergy => {
-                controller.ll_packets_out_ble.fetch_add(1, Ordering::Relaxed);
-                if is_p2p {
-                    controller.ble_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
-                }
+        if phy == Phy::LowEnergy {
+            controller.ll_packets_out_ble.fetch_add(1, Ordering::Relaxed);
+            if is_p2p {
+                controller.ble_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
             }
-            _ => {
-                controller.ll_packets_out_classic.fetch_add(1, Ordering::Relaxed);
-                if is_p2p {
-                    controller.classic_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
-                }
+        } else {
+            controller.ll_packets_out_classic.fetch_add(1, Ordering::Relaxed);
+            if is_p2p {
+                controller.classic_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         // rootcanal request to send ll through bluetooth medium
@@ -662,5 +659,56 @@ mod tests {
         controller.receive_ll(&acl_payload_bytes, Phy::BrEdr, -80);
         assert_eq!(controller.get_stats().ble_p2p_rx_count, 1);
         assert_eq!(controller.get_stats().classic_p2p_rx_count, 1);
+    }
+
+    const TEST_CONTROLLER_ID: Id = 1;
+    const TEST_ADDRESS: &str = "01:02:03:04:05:06";
+    const UNKNOWN_PHY_TYPE: c_int = 999;
+    const DEFAULT_TX_POWER: c_int = 0;
+    const INVALID_PACKET_REASON: c_int = 0;
+
+    fn new_test_controller() -> Controller {
+        let address = Address::from_str(TEST_ADDRESS).unwrap();
+        ControllerImpl::new(
+            TEST_CONTROLLER_ID,
+            address,
+            Box::new(MockControllerCallbacks),
+            Box::new(MockBtOps),
+            None,
+        )
+    }
+
+    #[test]
+    fn test_send_ll_trampoline_unknown_phy_records_error_stat() {
+        let controller = new_test_controller();
+        let mut weak = Arc::downgrade(&controller);
+
+        let (stats, _guard) = common::util::netsim_logger::isolated_error_stats();
+        send_ll_trampoline(
+            (&raw mut weak).cast::<c_void>(),
+            [].as_ptr(),
+            0,
+            UNKNOWN_PHY_TYPE,
+            DEFAULT_TX_POWER,
+        );
+
+        assert_eq!(stats.snapshot(), vec![(crate::err::Code::UnknownPhy as u32, 1)]);
+    }
+
+    #[test]
+    fn test_invalid_packet_trampoline_records_no_error_stats() {
+        let controller = new_test_controller();
+        let mut weak = Arc::downgrade(&controller);
+
+        let (stats, _guard) = common::util::netsim_logger::isolated_error_stats();
+        invalid_packet_trampoline(
+            (&raw mut weak).cast::<c_void>(),
+            INVALID_PACKET_REASON,
+            c"bad".as_ptr(),
+            [].as_ptr(),
+            0,
+        );
+
+        assert_eq!(stats.snapshot(), vec![]);
     }
 }

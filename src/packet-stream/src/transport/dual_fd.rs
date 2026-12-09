@@ -25,7 +25,7 @@ use async_trait::async_trait;
 #[cfg(all(not(test), feature = "cuttlefish"))]
 use command_fds::inherited::take_fd_ownership;
 use futures::{SinkExt, ready, stream::StreamExt};
-use netsim_types::{Chip, ChipInfo, ChipKind, DeviceInfo};
+use netsim_types::{CellularProperties, Chip, ChipInfo, ChipKind, DeviceInfo, non_empty_trimmed};
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
     sys::socket::{SockFlag, accept4, getsockopt, sockopt},
@@ -36,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, unix::AsyncFd};
 use tokio_util::codec::FramedRead;
 
 use crate::{
+    err,
     error::{PacketStreamError, Result},
     transport::{
         H4Codec, ModemCodec, NciCodec, UciCodec,
@@ -53,6 +54,17 @@ pub struct DeviceConfig {
     pub device_info: Option<DeviceInfo>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CellularPropertiesConfig {
+    #[serde(rename = "simType", alias = "sim_type")]
+    pub sim_type: Option<i32>,
+    #[serde(rename = "simProfile", alias = "sim_profile")]
+    pub sim_profile: Option<String>,
+    #[serde(rename = "phoneNumber", alias = "phone_number")]
+    pub phone_number: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChipConfig {
     pub kind: String,
@@ -67,6 +79,8 @@ pub struct ChipConfig {
     pub sim_type: Option<i32>,
     #[serde(rename = "simProfile")]
     pub sim_profile: Option<String>,
+    #[serde(default, rename = "cellularProperties", alias = "cellular_properties")]
+    pub cellular_properties: Option<CellularPropertiesConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,8 +96,7 @@ pub struct DualFdChipEndpoints {
     /// Output from the device (netsim reads from it). When `None`, `in_fd` is
     /// bidirectional; must be `None` when `in_fd` is a listening socket.
     pub out_fd: Option<OwnedFd>,
-    pub sim_type: Option<i32>,
-    pub sim_profile: Option<String>,
+    pub cellular_properties: Option<CellularProperties>,
 }
 
 #[derive(Debug)]
@@ -157,7 +170,7 @@ impl AsyncRead for AsyncGenericFd {
                     return Poll::Ready(Ok(()));
                 }
                 Ok(Err(err)) => return Poll::Ready(Err(err)),
-                Err(_would_block) => continue,
+                Err(_would_block) => {}
             }
         }
     }
@@ -176,7 +189,7 @@ impl AsyncWrite for AsyncGenericFd {
             match guard.try_io(|inner| write(inner, buf).map_err(io::Error::from)) {
                 Ok(Ok(bytes_written)) => return Poll::Ready(Ok(bytes_written)),
                 Ok(Err(err)) => return Poll::Ready(Err(err)),
-                Err(_would_block) => continue,
+                Err(_would_block) => {}
             }
         }
     }
@@ -199,8 +212,21 @@ pub struct DualFdListener {
     listening_sockets: Vec<ListeningSocketEntry>,
 }
 
-type StaticStreamEntry = (DeviceInfo, String, Option<i32>, Option<String>, (OwnedFd, OwnedFd));
-type ListeningSocketEntry = (DeviceInfo, String, Option<i32>, Option<String>, AsyncFd<OwnedFd>);
+type StaticStreamEntry = (DeviceInfo, String, Option<CellularProperties>, (OwnedFd, OwnedFd));
+type ListeningSocketEntry = (DeviceInfo, String, Option<CellularProperties>, AsyncFd<OwnedFd>);
+
+fn resolve_cellular_properties(chip: &ChipConfig) -> Option<CellularProperties> {
+    let cell_props = chip.cellular_properties.as_ref();
+    let sim_type = cell_props.and_then(|p| p.sim_type).or(chip.sim_type);
+    let sim_profile = non_empty_trimmed(cell_props.and_then(|p| p.sim_profile.as_deref()))
+        .or_else(|| non_empty_trimmed(chip.sim_profile.as_deref()));
+    let phone_number = non_empty_trimmed(cell_props.and_then(|p| p.phone_number.as_deref()));
+    if sim_type.is_some() || sim_profile.is_some() || phone_number.is_some() {
+        Some(CellularProperties { sim_type, sim_profile, phone_number })
+    } else {
+        None
+    }
+}
 
 fn resolve_device_info(name: Option<&str>, device_info: Option<DeviceInfo>) -> DeviceInfo {
     let mut info = device_info.unwrap_or_default();
@@ -258,8 +284,7 @@ impl DualFdListener {
                 listener.add_stream_endpoints(
                     device_info.clone(),
                     chip.kind,
-                    chip.sim_type,
-                    chip.sim_profile,
+                    chip.cellular_properties,
                     chip.in_fd,
                     chip.out_fd,
                 )?;
@@ -281,11 +306,11 @@ impl DualFdListener {
                 } else {
                     chip.fd_out.filter(|&fd| fd != chip.fd_in).map(claim_fd).transpose()?
                 };
+                let cellular_properties = resolve_cellular_properties(chip);
                 self.add_stream_endpoints(
                     device_info.clone(),
                     chip.kind.clone(),
-                    chip.sim_type,
-                    chip.sim_profile.clone(),
+                    cellular_properties,
                     in_fd,
                     out_fd,
                 )?;
@@ -298,8 +323,7 @@ impl DualFdListener {
         &mut self,
         device_info: DeviceInfo,
         kind: String,
-        sim_type: Option<i32>,
-        sim_profile: Option<String>,
+        cellular_properties: Option<CellularProperties>,
         in_fd: OwnedFd,
         out_fd: Option<OwnedFd>,
     ) -> Result<()> {
@@ -318,7 +342,7 @@ impl DualFdListener {
                     "Failed to create AsyncFd for listening socket: {e}"
                 ))
             })?;
-            self.listening_sockets.push((device_info, kind, sim_type, sim_profile, async_fd));
+            self.listening_sockets.push((device_info, kind, cellular_properties, async_fd));
         } else {
             let out_fd = match out_fd {
                 Some(fd) => fd,
@@ -328,8 +352,7 @@ impl DualFdListener {
             self.pending_static_streams.push_back((
                 device_info,
                 kind,
-                sim_type,
-                sim_profile,
+                cellular_properties,
                 (in_fd, out_fd),
             ));
         }
@@ -353,7 +376,7 @@ async fn accept_one_connection(async_fd: &AsyncFd<OwnedFd>) -> Result<(OwnedFd, 
                 return Ok((connected_fd, cloned_fd));
             }
             Ok(Err(err)) => return Err(PacketStreamError::Io(err)),
-            Err(_would_block) => continue,
+            Err(_would_block) => {}
         }
     }
 }
@@ -361,8 +384,7 @@ async fn accept_one_connection(async_fd: &AsyncFd<OwnedFd>) -> Result<(OwnedFd, 
 fn create_stream_and_sink(
     device_info: DeviceInfo,
     chip_kind: String,
-    sim_type: Option<i32>,
-    sim_profile: Option<String>,
+    cellular_properties: Option<CellularProperties>,
     in_fd: OwnedFd,
     out_fd: OwnedFd,
 ) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
@@ -375,11 +397,10 @@ fn create_stream_and_sink(
             name: chip_kind.clone(),
             kind,
             id: chip_kind.clone(),
-            manufacturer: "".to_string(),
-            product_name: "".to_string(),
-            address: "".to_string(),
-            sim_type,
-            sim_profile,
+            manufacturer: String::new(),
+            product_name: String::new(),
+            address: String::new(),
+            cellular_properties,
             loopback: false,
             bt_properties: None,
         }),
@@ -425,62 +446,116 @@ fn create_stream_and_sink(
     Ok((stream, sink, chip_info, guid))
 }
 
-#[async_trait]
-impl TransportListener for DualFdListener {
-    async fn accept(&mut self) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
-        while let Some((device, chip_kind, sim_type, sim_profile, (in_fd, out_fd))) =
+trait SocketAcceptor: Send {
+    fn accept_connection<'a>(
+        &mut self,
+        async_fd: &'a AsyncFd<OwnedFd>,
+    ) -> impl std::future::Future<Output = Result<(OwnedFd, OwnedFd)>> + Send + use<'a, Self>;
+}
+
+struct OsSocketAcceptor;
+
+impl SocketAcceptor for OsSocketAcceptor {
+    fn accept_connection<'a>(
+        &mut self,
+        async_fd: &'a AsyncFd<OwnedFd>,
+    ) -> impl std::future::Future<Output = Result<(OwnedFd, OwnedFd)>> + Send + use<'a> {
+        accept_one_connection(async_fd)
+    }
+}
+
+impl DualFdListener {
+    async fn accept_with<A>(
+        &mut self,
+        mut acceptor: A,
+    ) -> Result<(PacketStream, PacketSink, ChipInfo, String)>
+    where
+        A: SocketAcceptor,
+    {
+        while let Some((device, chip_kind, cellular_properties, (in_fd, out_fd))) =
             self.pending_static_streams.pop_front()
         {
-            match create_stream_and_sink(device, chip_kind, sim_type, sim_profile, in_fd, out_fd) {
+            match create_stream_and_sink(device, chip_kind, cellular_properties, in_fd, out_fd) {
                 Ok(res) => return Ok(res),
                 Err(error) => {
-                    tracing::warn!(%error, "Failed to create transport for static FD, skipping");
+                    let code = if matches!(error, PacketStreamError::InvalidConfig(_)) {
+                        err::Code::DualFdInvalidConfig
+                    } else {
+                        err::Code::StaticFdTransportCreateFailed
+                    };
+                    tracing::warn!(
+                        code = code as u32,
+                        %error,
+                        "Failed to create transport for static FD, skipping"
+                    );
                 }
             }
         }
 
         if self.listening_sockets.is_empty() {
-            std::future::pending().await
+            std::future::pending::<()>().await;
         }
 
         // Recreating and boxing futures on every loop iteration is fine because we only
         // loop on transient accept errors, which are rare. This is not a hot path.
         loop {
             let mut accept_futures = Vec::new();
-            for (device, chip_kind, sim_type, sim_profile, async_fd) in &self.listening_sockets {
+            for (device, chip_kind, cellular_properties, async_fd) in &self.listening_sockets {
+                let fut = acceptor.accept_connection(async_fd);
                 accept_futures.push(Box::pin(async move {
-                    let res = accept_one_connection(async_fd).await;
-                    (device, chip_kind, *sim_type, sim_profile, res)
+                    let res = fut.await;
+                    (device, chip_kind, cellular_properties, res)
                 }));
             }
 
             let (result, _, _remaining) = futures::future::select_all(accept_futures).await;
-            let (device, chip_kind, sim_type, sim_profile, res) = result;
+            let (device, chip_kind, cellular_properties, res) = result;
 
             match res {
                 Ok((connected_fd, cloned_fd)) => {
                     match create_stream_and_sink(
                         device.clone(),
                         chip_kind.clone(),
-                        sim_type,
-                        sim_profile.clone(),
+                        cellular_properties.clone(),
                         connected_fd,
                         cloned_fd,
                     ) {
                         Ok(res) => return Ok(res),
                         Err(error) => {
+                            let code = if matches!(error, PacketStreamError::InvalidConfig(_)) {
+                                err::Code::DualFdInvalidConfig
+                            } else {
+                                err::Code::AcceptedFdTransportCreateFailed
+                            };
                             tracing::warn!(
+                                code = code as u32,
                                 %error,
                                 "Failed to create transport for accepted connection, continuing"
                             );
                         }
                     }
                 }
+                Err(PacketStreamError::Io(error))
+                    if super::adapters::is_transient_accept_error(&error) =>
+                {
+                    tracing::debug!(%error, "Transient accept4 error, continuing");
+                }
                 Err(error) => {
-                    tracing::warn!(%error, "accept4 failed, continuing");
+                    tracing::warn!(
+                        code = err::Code::DualFdAccept4Failed as u32,
+                        %error,
+                        "accept4 failed, continuing"
+                    );
                 }
             }
         }
+    }
+}
+
+#[async_trait]
+impl TransportListener for DualFdListener {
+    async fn accept(&mut self) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
+        self.accept_with(OsSocketAcceptor).await
     }
 
     fn local_addr(&self) -> Result<StreamAddress> {
@@ -508,12 +583,37 @@ mod tests {
         path::Path,
     };
 
+    use futures::FutureExt;
     use nix::unistd::pipe;
 
     use super::*;
 
     const EXPECTED_CHIP_COUNT: i32 = 2;
     const EXPECTED_DEVICE_COUNT: i32 = 1;
+    const HCI_RESET_CMD: &[u8] = &[0x01, 0x03, 0x0c, 0x00];
+
+    fn static_fd_listener(configs: &[(&str, i32, Option<i32>)]) -> DualFdListener {
+        let chips = configs
+            .iter()
+            .map(|&(kind, fd_in, fd_out)| ChipConfig {
+                kind: kind.to_string(),
+                fd_in,
+                fd_out,
+                model: None,
+                sim_type: None,
+                sim_profile: None,
+                cellular_properties: None,
+            })
+            .collect();
+        let config = DualFdConfig {
+            devices: vec![DeviceConfig {
+                name: Some("test-dev".to_string()),
+                chips,
+                device_info: None,
+            }],
+        };
+        DualFdListener::new(config).unwrap()
+    }
 
     struct SocketGuard<'a>(&'a Path);
 
@@ -527,7 +627,7 @@ mod tests {
         match std::fs::remove_file(socket_path) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => panic!("failed to remove stale socket {socket_path:?}: {e}"),
+            Err(e) => panic!("failed to remove stale socket {}: {e}", socket_path.display()),
         }
         UnixListener::bind(socket_path).unwrap()
     }
@@ -600,10 +700,10 @@ mod tests {
         let (mut stream1, mut sink1, chip_info1, _guid) = listener.accept().await.unwrap();
         let chip1 = chip_info1.chip.unwrap();
         assert_eq!(chip1.name, "BLUETOOTH");
-        assert_eq!(chip1.sim_type, Some(expected_sim_type));
-        assert_eq!(chip1.sim_profile.as_deref(), Some(expected_sim_profile));
+        let cell_props = chip1.cellular_properties.unwrap();
+        assert_eq!(cell_props.sim_type, Some(expected_sim_type));
+        assert_eq!(cell_props.sim_profile.as_deref(), Some(expected_sim_profile));
 
-        const HCI_RESET_CMD: &[u8] = &[1, 0x03, 0x0c, 0x00];
         nix::unistd::write(&guest_to_host_w, HCI_RESET_CMD).unwrap();
 
         let frame1 = stream1.next().await.unwrap().unwrap();
@@ -820,8 +920,7 @@ mod tests {
                 kind: "CELLULAR".to_string(),
                 in_fd,
                 out_fd: None,
-                sim_type: None,
-                sim_profile: None,
+                cellular_properties: None,
             }],
         }];
 
@@ -845,8 +944,7 @@ mod tests {
                 kind: "CELLULAR".to_string(),
                 in_fd,
                 out_fd: Some(out_fd),
-                sim_type: None,
-                sim_profile: None,
+                cellular_properties: None,
             }],
         }];
 
@@ -875,8 +973,7 @@ mod tests {
                 kind: "CELLULAR".to_string(),
                 in_fd: w_fd,
                 out_fd: Some(r_fd),
-                sim_type: None,
-                sim_profile: None,
+                cellular_properties: None,
             }],
         }];
         let mut listener = DualFdListener::try_new_with_owned_fds(endpoints).unwrap();
@@ -935,8 +1032,7 @@ mod tests {
                     kind: "CELLULAR".to_string(),
                     in_fd: w_fd1,
                     out_fd: Some(r_fd1),
-                    sim_type: None,
-                    sim_profile: None,
+                    cellular_properties: None,
                 }],
             },
             DualFdDeviceEndpoints {
@@ -950,8 +1046,7 @@ mod tests {
                     kind: "BLUETOOTH".to_string(),
                     in_fd: w_fd2,
                     out_fd: Some(r_fd2),
-                    sim_type: None,
-                    sim_profile: None,
+                    cellular_properties: None,
                 }],
             },
         ];
@@ -997,15 +1092,17 @@ mod tests {
                     kind: "CELLULAR".to_string(),
                     in_fd: OwnedFd::from(host_sock),
                     out_fd: None,
-                    sim_type: None,
-                    sim_profile: None,
+                    cellular_properties: None,
                 },
                 DualFdChipEndpoints {
                     kind: "BLUETOOTH".to_string(),
                     in_fd: host_to_guest_w,
                     out_fd: Some(guest_to_host_r),
-                    sim_type: Some(CHIP1_SIM_TYPE),
-                    sim_profile: Some(CHIP1_SIM_PROFILE.to_string()),
+                    cellular_properties: Some(CellularProperties {
+                        sim_type: Some(CHIP1_SIM_TYPE),
+                        sim_profile: Some(CHIP1_SIM_PROFILE.to_string()),
+                        phone_number: None,
+                    }),
                 },
             ],
         }];
@@ -1018,6 +1115,287 @@ mod tests {
             host_to_guest_r,
             CHIP1_SIM_TYPE,
             CHIP1_SIM_PROFILE,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_dual_fd_listener_uwb_and_nfc_static_streams() {
+        const UCI_CTRL_PKT: &[u8] = &[0x20, 0x00, 0x00, 0x02, 0xaa, 0xbb];
+        const NCI_CTRL_PKT: &[u8] = &[0x20, 0x01, 0x02, 0xcc, 0xdd];
+
+        let (mut uwb_guest, uwb_host) = UnixStream::pair().unwrap();
+        let (mut nfc_guest, nfc_host) = UnixStream::pair().unwrap();
+        let mut listener = static_fd_listener(&[
+            ("UWB", uwb_host.into_raw_fd(), None),
+            ("NFC", nfc_host.into_raw_fd(), None),
+        ]);
+
+        uwb_guest.write_all(UCI_CTRL_PKT).unwrap();
+        let (mut uwb_stream, _uwb_sink, uwb_info, _guid) = listener.accept().await.unwrap();
+        assert_eq!(uwb_info.chip.unwrap().kind, ChipKind::UWB);
+        let uwb_frame = uwb_stream.next().await.unwrap().unwrap();
+        assert_eq!(uwb_frame.as_ref(), UCI_CTRL_PKT);
+
+        nfc_guest.write_all(NCI_CTRL_PKT).unwrap();
+        let (mut nfc_stream, _nfc_sink, nfc_info, _guid) = listener.accept().await.unwrap();
+        assert_eq!(nfc_info.chip.unwrap().kind, ChipKind::NFC);
+        let nci_frame = nfc_stream.next().await.unwrap().unwrap();
+        assert_eq!(nci_frame.as_ref(), NCI_CTRL_PKT);
+    }
+
+    #[tokio::test]
+    async fn test_dual_fd_listener_skips_unsupported_chip() {
+        let (_bad_guest, bad_host) = UnixStream::pair().unwrap();
+        let (mut bt_guest, bt_host) = UnixStream::pair().unwrap();
+
+        let mut listener = static_fd_listener(&[
+            ("UNSPECIFIED", bad_host.into_raw_fd(), None),
+            ("BLUETOOTH", bt_host.into_raw_fd(), None),
+        ]);
+
+        let (mut bt_stream, _bt_sink, bt_info, _guid) = listener.accept().await.unwrap();
+        assert_eq!(bt_info.chip.unwrap().kind, ChipKind::BLUETOOTH);
+
+        bt_guest.write_all(HCI_RESET_CMD).unwrap();
+        let hci_frame = bt_stream.next().await.unwrap().unwrap();
+        assert_eq!(hci_frame.as_ref(), HCI_RESET_CMD);
+    }
+
+    #[tokio::test]
+    async fn test_dual_fd_listener_shutdown_clears_pending_streams() {
+        let (mut bt_guest, bt_host) = UnixStream::pair().unwrap();
+        bt_guest.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+
+        let mut listener = static_fd_listener(&[("BLUETOOTH", bt_host.into_raw_fd(), None)]);
+
+        listener.shutdown().await.unwrap();
+
+        let mut eof_buf = [0u8; 1];
+        assert_eq!(bt_guest.read(&mut eof_buf).unwrap(), 0);
+
+        // With pending_static_streams and listening_sockets cleared by DualFdListener::shutdown,
+        // DualFdListener::accept must park on std::future::pending() rather than reach
+        // futures::future::select_all, which panics on an empty set.
+        assert!(
+            listener.accept().now_or_never().is_none(),
+            "DualFdListener::accept should remain pending after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dual_fd_listener_cellular_properties_override_and_fallback() {
+        const LEGACY_SIM_TYPE: i32 = 2;
+        const OVERRIDE_SIM_TYPE: i32 = 0;
+        const LEGACY_SIM_PROFILE: &str = "legacy.xml";
+        const OVERRIDE_PHONE_NUMBER: &str = "+15550199999";
+
+        let (r_fd, w_fd) = pipe().unwrap();
+        let json_config = format!(
+            r#"{{
+                "devices": [
+                    {{
+                        "name": "cell-dev",
+                        "chips": [
+                            {{
+                                "kind": "CELLULAR",
+                                "fdIn": {},
+                                "fdOut": {},
+                                "simType": {LEGACY_SIM_TYPE},
+                                "simProfile": "  {LEGACY_SIM_PROFILE}  ",
+                                "cellularProperties": {{
+                                    "simType": {OVERRIDE_SIM_TYPE},
+                                    "simProfile": "   ",
+                                    "phoneNumber": "  {OVERRIDE_PHONE_NUMBER}  "
+                                }}
+                            }}
+                        ]
+                    }}
+                ]
+            }}"#,
+            w_fd.into_raw_fd(),
+            r_fd.into_raw_fd(),
+        );
+        let config: DualFdConfig = serde_json::from_str(&json_config).unwrap();
+        let mut listener = DualFdListener::new(config).unwrap();
+        let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
+        let chip = chip_info.chip.unwrap();
+        assert_eq!(
+            chip.cellular_properties,
+            Some(CellularProperties {
+                sim_type: Some(OVERRIDE_SIM_TYPE),
+                sim_profile: Some(LEGACY_SIM_PROFILE.to_string()),
+                phone_number: Some(OVERRIDE_PHONE_NUMBER.to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dual_fd_listener_blank_cellular_properties_normalizes_to_none() {
+        let (r_fd, w_fd) = pipe().unwrap();
+        let json_config = format!(
+            r#"{{
+                "devices": [
+                    {{
+                        "name": "blank-cell-dev",
+                        "chips": [
+                            {{
+                                "kind": "CELLULAR",
+                                "fdIn": {},
+                                "fdOut": {},
+                                "simProfile": "   ",
+                                "cellularProperties": {{
+                                    "simProfile": " ",
+                                    "phoneNumber": "\t"
+                                }}
+                            }}
+                        ]
+                    }}
+                ]
+            }}"#,
+            w_fd.into_raw_fd(),
+            r_fd.into_raw_fd(),
+        );
+        let config: DualFdConfig = serde_json::from_str(&json_config).unwrap();
+        let mut listener = DualFdListener::new(config).unwrap();
+        let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
+        let chip = chip_info.chip.unwrap();
+        assert_eq!(chip.cellular_properties, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_static_fd_invalid_config_records_error_code() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let (_bad_guest, bad_host) = UnixStream::pair().unwrap();
+        let (_good_guest, good_host) = UnixStream::pair().unwrap();
+        let mut listener = static_fd_listener(&[
+            ("WIFI", bad_host.into_raw_fd(), None),
+            ("CELLULAR", good_host.into_raw_fd(), None),
+        ]);
+
+        let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
+        assert_eq!(table.snapshot(), vec![(err::Code::DualFdInvalidConfig as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_static_fd_transport_create_failed_records_error_code() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        // /dev/null rejects epoll_ctl(EPOLL_CTL_ADD) with EPERM on Linux,
+        // exercising the OS FD setup failure branch in create_stream_and_sink.
+        let unepollable_fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        let (_good_guest, good_host) = UnixStream::pair().unwrap();
+        let mut listener = static_fd_listener(&[
+            ("CELLULAR", unepollable_fd, None),
+            ("BLUETOOTH", good_host.into_raw_fd(), None),
+        ]);
+
+        let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "BLUETOOTH");
+        assert_eq!(table.snapshot(), vec![(err::Code::StaticFdTransportCreateFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_accepted_fd_invalid_config_records_error_code() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let pid = std::process::id();
+        let bad_sock_path = std::env::temp_dir().join(format!("test_dualfd_bad_{pid}.sock"));
+        let good_sock_path = std::env::temp_dir().join(format!("test_dualfd_good_{pid}.sock"));
+        let bad_listener = prepare_test_socket(&bad_sock_path);
+        let _bad_guard = SocketGuard(&bad_sock_path);
+        let good_listener = prepare_test_socket(&good_sock_path);
+        let _good_guard = SocketGuard(&good_sock_path);
+
+        let mut listener = static_fd_listener(&[
+            ("WIFI", bad_listener.into_raw_fd(), None),
+            ("CELLULAR", good_listener.into_raw_fd(), None),
+        ]);
+
+        let accept_fut = listener.accept();
+        let client_fut = async {
+            let mut bad_client = tokio::net::UnixStream::connect(&bad_sock_path).await.unwrap();
+            let mut eof_buf = [0u8; 1];
+            assert_eq!(bad_client.read(&mut eof_buf).await.unwrap(), 0);
+            tokio::net::UnixStream::connect(&good_sock_path).await.unwrap()
+        };
+        let (accept_res, _good_client) = tokio::join!(accept_fut, client_fut);
+        let (_stream, _sink, chip_info, _guid) = accept_res.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
+        assert_eq!(table.snapshot(), vec![(err::Code::DualFdInvalidConfig as u32, 1)]);
+    }
+
+    struct QueuedAcceptor(VecDeque<Result<(OwnedFd, OwnedFd)>>);
+
+    impl SocketAcceptor for QueuedAcceptor {
+        fn accept_connection<'a>(
+            &mut self,
+            _async_fd: &'a AsyncFd<OwnedFd>,
+        ) -> impl std::future::Future<Output = Result<(OwnedFd, OwnedFd)>> + Send + use<'a>
+        {
+            let res = self.0.pop_front().expect("queued accept result");
+            std::future::ready(res)
+        }
+    }
+
+    async fn assert_accept_with_first_result_stats(
+        sock_name: &str,
+        first: Result<(OwnedFd, OwnedFd)>,
+        expected: Option<err::Code>,
+    ) {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let sock_path =
+            std::env::temp_dir().join(format!("{sock_name}_{}.sock", std::process::id()));
+        let raw_listener = prepare_test_socket(&sock_path);
+        let _sock_guard = SocketGuard(&sock_path);
+
+        let mut listener = static_fd_listener(&[("CELLULAR", raw_listener.into_raw_fd(), None)]);
+
+        let (_good_guest, good_host) = UnixStream::pair().unwrap();
+        let good_in = OwnedFd::from(good_host);
+        let good_out = good_in.try_clone().unwrap();
+        let acceptor = QueuedAcceptor(VecDeque::from([first, Ok((good_in, good_out))]));
+
+        let (_stream, _sink, chip_info, _guid) = listener.accept_with(acceptor).await.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
+        let expected_stats: Vec<(u32, u32)> =
+            expected.into_iter().map(|code| (code as u32, 1)).collect();
+        assert_eq!(table.snapshot(), expected_stats);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_accepted_fd_transport_create_failed_records_error_code() {
+        let bad_in = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let bad_out = bad_in.try_clone().unwrap();
+        assert_accept_with_first_result_stats(
+            "test_dualfd_accepted_os",
+            Ok((bad_in, bad_out)),
+            Some(err::Code::AcceptedFdTransportCreateFailed),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_dual_fd_accept4_failed_records_error_code() {
+        assert_accept_with_first_result_stats(
+            "test_dualfd_accept4",
+            Err(PacketStreamError::Io(io::Error::other("injected accept4 failure"))),
+            Some(err::Code::DualFdAccept4Failed),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_dual_fd_accept4_transient_error_skips_error_code() {
+        assert_accept_with_first_result_stats(
+            "test_dualfd_accept4_transient",
+            Err(PacketStreamError::Io(io::Error::from(io::ErrorKind::ConnectionAborted))),
+            None,
         )
         .await;
     }

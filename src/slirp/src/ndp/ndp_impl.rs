@@ -36,7 +36,7 @@ pub(crate) const SLAAC_PREFIX_LEN: u8 = 64;
 const IPV6_MIN_MTU: usize = 1280;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct NdpEntry {
+struct NdpEntry {
     mac: MacAddr,
     #[serde(skip)]
     last_accessed_tick: u64,
@@ -44,9 +44,9 @@ pub(crate) struct NdpEntry {
 
 /// Handles Neighbor Discovery Protocol (NDP) for IPv6.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NdpTable {
-    pub(crate) cache: HashMap<Ipv6Addr, NdpEntry>,
-    pub(crate) access_counter: u64,
+pub(crate) struct NdpTable {
+    cache: HashMap<Ipv6Addr, NdpEntry>,
+    access_counter: u64,
 }
 
 impl Default for NdpTable {
@@ -56,13 +56,13 @@ impl Default for NdpTable {
 }
 
 impl NdpTable {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { cache: HashMap::new(), access_counter: 0 }
     }
 
     /// Adds or updates an entry in the NDP table with bounded size limit and
     /// LRU eviction.
-    pub fn add_entry(&mut self, ip: Ipv6Addr, mac: MacAddr) {
+    pub(crate) fn add_entry(&mut self, ip: Ipv6Addr, mac: MacAddr) {
         const MAX_NDP_ENTRIES: usize = 512;
         self.access_counter = self.access_counter.wrapping_add(1);
         let current_tick = self.access_counter;
@@ -75,7 +75,7 @@ impl NdpTable {
     }
 
     /// Looks up a MAC address for the given IPv6 address.
-    pub fn lookup(&self, ip: &Ipv6Addr) -> Option<MacAddr> {
+    pub(crate) fn lookup(&self, ip: &Ipv6Addr) -> Option<MacAddr> {
         self.cache.get(ip).map(|entry| entry.mac)
     }
 }
@@ -124,27 +124,25 @@ impl NdpReply {
         Self::router_advertisement(config, ALL_NODES_MULTICAST_V6, ALL_NODES_MAC)
     }
 
+    fn frame_header(&self) -> Icmpv6FrameHeader {
+        let (icmp_type, src_mac, dst_mac, src_ip, dst_ip) = match self {
+            Self::NeighborAdvertisement { src_mac, dst_mac, src_ip, dst_ip, .. } => {
+                (Icmpv6Type::NeighborAdvertisement, *src_mac, *dst_mac, *src_ip, *dst_ip)
+            }
+            Self::RouterAdvertisement { src_mac, dst_mac, src_ip, dst_ip, .. } => {
+                (Icmpv6Type::RouterAdvertisement, *src_mac, *dst_mac, *src_ip, *dst_ip)
+            }
+        };
+        Icmpv6FrameHeader { src_mac, dst_mac, src_ip, dst_ip, icmp_type }
+    }
+
     /// Encodes the NDP reply into the provided buffer as a complete Ethernet + IPv6 + ICMPv6 frame.
     ///
     /// Returns the number of bytes written, or `None` if the buffer is too small.
-    pub(crate) fn encode(&self, buf: &mut [u8]) -> Option<usize> {
+    pub(super) fn encode(&self, buf: &mut [u8]) -> Option<usize> {
+        let hdr = self.frame_header();
         match self {
-            Self::NeighborAdvertisement {
-                src_mac,
-                dst_mac,
-                src_ip,
-                dst_ip,
-                target_ip,
-                target_mac,
-                flags,
-            } => {
-                let hdr = Icmpv6FrameHeader {
-                    src_mac: *src_mac,
-                    dst_mac: *dst_mac,
-                    src_ip: *src_ip,
-                    dst_ip: *dst_ip,
-                    icmp_type: Icmpv6Type::NeighborAdvertisement,
-                };
+            Self::NeighborAdvertisement { target_ip, target_mac, flags, .. } => {
                 encode_icmpv6_frame(
                     buf,
                     &hdr,
@@ -157,22 +155,7 @@ impl NdpReply {
                     },
                 )
             }
-            Self::RouterAdvertisement {
-                src_mac,
-                dst_mac,
-                src_ip,
-                dst_ip,
-                prefix,
-                prefix_len,
-                dns_server,
-            } => {
-                let hdr = Icmpv6FrameHeader {
-                    src_mac: *src_mac,
-                    dst_mac: *dst_mac,
-                    src_ip: *src_ip,
-                    dst_ip: *dst_ip,
-                    icmp_type: Icmpv6Type::RouterAdvertisement,
-                };
+            Self::RouterAdvertisement { prefix, prefix_len, dns_server, .. } => {
                 encode_icmpv6_frame(
                     buf,
                     &hdr,
@@ -180,7 +163,7 @@ impl NdpReply {
                     |payload| {
                         RouterAdvertisementBuilder::new(payload)?
                             .rdnss(dns_server.octets(), u32::from(RA_ROUTER_LIFETIME_SECS))
-                            .build(0, 0, src_mac.bytes, *prefix, *prefix_len)
+                            .build(0, 0, hdr.src_mac.bytes, *prefix, *prefix_len)
                     },
                 )
             }

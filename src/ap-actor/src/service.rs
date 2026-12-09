@@ -16,7 +16,9 @@ use actor_framework::{ActorService, DynContext};
 use tracing::{error, info, warn};
 
 use crate::{
-    ap_actor::{ApActor, ApId, ApReq, ApResponse, ApState, DEFAULT_AP_ID, WIFI_STREAM_ID},
+    ap_actor::{
+        ApActor, ApConfig, ApId, ApReq, ApResponse, ApState, DEFAULT_AP_ID, WIFI_STREAM_ID,
+    },
     error::ApError,
 };
 
@@ -43,18 +45,15 @@ impl ActorService for ApActor {
         params: Self::Create,
         _: &mut DynContext<Self>,
     ) -> Result<Self::Id, Self::Error> {
-        let id_val = match id {
-            Some(i) => {
-                if i.0 >= self.next_ap_id {
-                    self.next_ap_id = i.0 + 1;
-                }
-                i
+        let id_val = if let Some(i) = id {
+            if i.0 >= self.next_ap_id {
+                self.next_ap_id = i.0 + 1;
             }
-            None => {
-                let i = self.next_ap_id;
-                self.next_ap_id += 1;
-                ApId(i)
-            }
+            i
+        } else {
+            let i = self.next_ap_id;
+            self.next_ap_id += 1;
+            ApId(i)
         };
 
         if self.aps.contains_key(&id_val) {
@@ -65,7 +64,7 @@ impl ActorService for ApActor {
         if id_val == DEFAULT_AP_ID {
             self.default_ap_config = Some(state.config.clone());
         }
-        self.shared_keys.add_bssid(state.config.bssid);
+        self.register_bssid(&state.config);
         self.aps.insert(id_val, state);
 
         info!("Created AP with ID: {}", id_val);
@@ -101,35 +100,23 @@ impl ActorService for ApActor {
             }
             for mac_str in ap_u.force_disconnect {
                 // Find MAC for this string
-                let mac = match mac_str.parse::<netsim_packets::MacAddr>() {
-                    Ok(m) => m,
-                    Err(_) => {
-                        warn!(
-                            code = crate::err::Code::ForceDisconnectInvalidMac as u32,
-                            "Invalid MAC address in force_disconnect: {}", mac_str
-                        );
-                        continue;
-                    }
+                let Ok(mac) = mac_str.parse::<netsim_packets::MacAddr>() else {
+                    warn!(
+                        code = crate::err::Code::ForceDisconnectInvalidMac as u32,
+                        "Invalid MAC address in force_disconnect: {}", mac_str
+                    );
+                    continue;
                 };
 
-                if !ap_state.associations.remove(&mac) {
+                if !ap_state.associations.contains(&mac) {
                     warn!(
                         code = crate::err::Code::ForceDisconnectUnknownMac as u32,
                         "Requested force disconnect for unknown MAC: {}", mac
                     );
                     continue;
                 }
-
-                // Also clear sessions if any
-                if let Some(wpa) = &mut ap_state.wpa {
-                    wpa.remove_session(&mac);
-                }
-                ap_state.sae_sessions.remove(&mac);
-                ap_state.eap_sessions.remove(&mac);
-                self.shared_keys.remove_session(&mac);
-                self.shared_keys.remove_station_bssid(&mac);
-
-                // Send Deauth Frame
+                ap_state.clear_station_state(&mac);
+                self.shared_keys.remove_station_for_bssid(&mac, &ap_state.config.bssid);
                 send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
             }
         }
@@ -147,27 +134,7 @@ impl ActorService for ApActor {
         _: &mut DynContext<Self>,
     ) -> Result<(), Self::Error> {
         if let Some(state) = self.aps.remove(&id) {
-            let bssid = state.config.bssid;
-            self.shared_keys.bssids.write().remove(&bssid);
-            self.shared_keys.gtks.write().remove(&bssid);
-
-            // Find and remove all stations associated with the deleted BSSID
-            let mut station_bssids = self.shared_keys.station_bssids.write();
-            let mut stations_to_remove = Vec::new();
-            station_bssids.retain(|sta, v| {
-                let matched = *v == bssid;
-                if matched {
-                    stations_to_remove.push(*sta);
-                }
-                !matched
-            });
-
-            // Remove their session keys
-            let mut sessions = self.shared_keys.sessions.write();
-            for sta in &stations_to_remove {
-                sessions.remove(sta);
-            }
-
+            self.shared_keys.remove_bssid(&state.config.bssid);
             info!("Deleted AP with ID: {}", id);
         } else {
             warn!(
@@ -219,19 +186,10 @@ impl ActorService for ApActor {
                 })?;
                 let ap_state = self.aps.get_mut(&id).ok_or(ApError::ApNotFound(id.0))?;
 
-                if ap_state.associations.remove(&mac) {
+                if ap_state.associations.contains(&mac) {
                     info!("ApActor: Force disconnecting MAC {} from AP {}", mac, id);
-
-                    // Clear sessions if any
-                    if let Some(wpa) = &mut ap_state.wpa {
-                        wpa.remove_session(&mac);
-                    }
-                    ap_state.sae_sessions.remove(&mac);
-                    ap_state.eap_sessions.remove(&mac);
-                    self.shared_keys.remove_session(&mac);
-                    self.shared_keys.remove_station_bssid(&mac);
-
-                    // Send Deauth Frame
+                    ap_state.clear_station_state(&mac);
+                    self.shared_keys.remove_station_for_bssid(&mac, &ap_state.config.bssid);
                     send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
                 } else {
                     warn!(
@@ -250,19 +208,28 @@ impl ActorService for ApActor {
 }
 
 impl ApActor {
+    fn register_bssid(&self, config: &ApConfig) {
+        let (is_secure, enterprise) = bssid_mode_flags(config);
+        self.shared_keys.register_bssid(config.bssid, is_secure, enterprise);
+    }
+
     fn handle_reset(&mut self) {
         self.aps.retain(|id, _| *id == DEFAULT_AP_ID);
         let base_config =
             self.default_ap_config.clone().unwrap_or_else(|| ApState::default().config);
-        let default_bssid = base_config.bssid;
+        let (is_secure, enterprise) = bssid_mode_flags(&base_config);
+        self.shared_keys.reset_with_mode(base_config.bssid, is_secure, enterprise);
         if let Some(default_ap) = self.aps.get_mut(&DEFAULT_AP_ID) {
             default_ap.reset(base_config);
         } else {
             self.aps.insert(DEFAULT_AP_ID, ApState::new(DEFAULT_AP_ID, base_config));
         }
-        self.shared_keys.reset(default_bssid);
         self.next_ap_id = DEFAULT_AP_ID.0 + 1;
     }
+}
+
+fn bssid_mode_flags(cfg: &ApConfig) -> (bool, bool) {
+    (cfg.wpa_passphrase.is_some(), cfg.enterprise_enabled)
 }
 
 fn send_deauth(

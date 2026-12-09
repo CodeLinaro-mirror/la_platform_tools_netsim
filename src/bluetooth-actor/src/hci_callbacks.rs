@@ -15,6 +15,7 @@
 use std::{collections::VecDeque, ffi::c_int, sync::Arc};
 
 use bytes::Bytes;
+use device_actor::DeviceClient;
 use futures::SinkExt;
 use netsim_model::ChipId;
 use parking_lot::Mutex;
@@ -64,7 +65,11 @@ impl ControllerCallbacks for HciCallbacks {
         if let Some(hci_tx) = self.hci_tx.as_ref() {
             debug!("send_hci: Sending packet len={}", h4_packet.len());
             if let Err(error) = hci_tx.try_send(h4_packet) {
-                error!(%error, "Failed to send HCI packet, dropping.");
+                error!(
+                    %error,
+                    code = crate::err::Code::HciPacketSendFailed as u32,
+                    "Failed to send HCI packet, dropping."
+                );
             }
         }
     }
@@ -74,7 +79,11 @@ impl ControllerCallbacks for HciCallbacks {
         if let Some(ll_tx) = self.ll_tx.as_ref() {
             let packet = Bytes::copy_from_slice(packet);
             if let Err(error) = ll_tx.try_send(packet) {
-                error!(%error, "Failed to send LL packet, dropping.");
+                error!(
+                    %error,
+                    code = crate::err::Code::LlPacketSendFailed as u32,
+                    "Failed to send LL packet, dropping."
+                );
             }
         }
     }
@@ -82,6 +91,7 @@ impl ControllerCallbacks for HciCallbacks {
     fn invalid_packet_received(&self, _source_id: Id, reason: c_int, message: &str, data: &[u8]) {
         let packet_hex = hex::encode(data);
         error!(
+            code = crate::err::Code::InvalidPacketReceived as u32,
             "[chip-{}] Invalid packet received by device: reason={reason}, message={message}, packet={packet_hex}",
             self.id
         );
@@ -106,31 +116,42 @@ pub(crate) async fn sink_loop(
     mut sink: netsim_model::PacketSink,
     mut receiver: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     id: ChipId,
+    device_client: DeviceClient,
 ) -> ChipId {
     debug!("sink_loop: Started for chip {}", id);
     while let Some(packet) = receiver.recv().await {
         debug!("sink_loop: Received packet len={}", packet.len());
         if let Err(error) = sink.send(packet).await {
-            error!(%error, "Sink for chip {id} failed");
+            if device_client.should_record_sink_error(&error) {
+                error!(
+                    %error,
+                    code = crate::err::Code::SinkTaskFailed as u32,
+                    "Sink for chip {id} failed"
+                );
+            } else {
+                debug!(%error, "Sink for chip {id} closed during disconnect or shutdown");
+            }
             // Skip sink.close(): SinkMapErr panics if sink.close() returns a second error.
             return id;
         }
         debug!("sink_loop: Sent packet successfully");
     }
     let _ = sink.close().await;
-    error!("Sink task for chip {} finished", id);
+    debug!("sink_loop: Sink task for chip {id} finished");
     id
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
+        io,
         pin::Pin,
         sync::atomic::{AtomicBool, Ordering},
         task::{Context, Poll},
     };
 
     use bytes::Bytes;
+    use common::util::netsim_logger::isolated_error_stats;
     use futures::Sink;
     use netsim_testing::mock_broken_sink;
     use tokio::sync::{mpsc, mpsc::error::TryRecvError};
@@ -139,6 +160,7 @@ mod tests {
 
     struct CloseFlagSink {
         closed: Arc<AtomicBool>,
+        sent: Arc<Mutex<Vec<Bytes>>>,
     }
 
     impl Sink<Bytes> for CloseFlagSink {
@@ -151,7 +173,8 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn start_send(self: Pin<&mut Self>, _item: Bytes) -> Result<(), Self::Error> {
+        fn start_send(self: Pin<&mut Self>, item: Bytes) -> Result<(), Self::Error> {
+            self.sent.lock().push(item);
             Ok(())
         }
 
@@ -171,8 +194,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_send_hci_drops_when_channel_full() {
+        let (table, _guard) = isolated_error_stats();
         // Create an extremely small channel with size 2.
         // This mimics the original issue where mpsc::channel(10) filled up rapidly
         // before tokio executors could awake `sink_loop` to drain the packets.
@@ -188,6 +212,7 @@ mod tests {
         // dropped immediately, which reproduces the exact packet loss causing test
         // failure.
         callbacks.send_hci(0, Bytes::from_static(b"req3")); // Dropped!
+        assert_eq!(table.snapshot(), vec![(crate::err::Code::HciPacketSendFailed as u32, 1)]);
 
         // Draining the queue reveals only the first two packets reached the sink
         let packet1 = hci_rx.recv().await.unwrap();
@@ -205,8 +230,10 @@ mod tests {
 
     #[test]
     fn test_invalid_packet_received() {
+        let (table, _guard) = isolated_error_stats();
         let callbacks = HciCallbacks::new(ChipId::from(1));
         callbacks.invalid_packet_received(0, 1, "test error message", &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(table.snapshot(), vec![(crate::err::Code::InvalidPacketReceived as u32, 1)]);
     }
 
     #[test]
@@ -228,30 +255,153 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    struct FailingSink {
+        kind: io::ErrorKind,
+    }
+
+    impl Sink<Bytes> for FailingSink {
+        type Error = io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Bytes) -> Result<(), Self::Error> {
+            Err(io::Error::new(self.kind, "sink write failed"))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn failing_packet_sink(kind: io::ErrorKind) -> netsim_model::PacketSink {
+        Box::pin(FailingSink { kind }.sink_map_err(io::Error::other))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn test_sink_loop_broken_pipe_map_err_returns_without_panic() {
+        netsim_testing::setup(None);
+        let (table, _guard) = isolated_error_stats();
+        let (_device_actor, device_client) = device_actor::new();
         let (tx, rx) = mpsc::channel(4);
         let sink = mock_broken_sink();
 
         tx.send(Bytes::from_static(b"packet")).await.expect("send packet");
 
-        let returned_id = sink_loop(sink, rx, ChipId::from(1)).await;
+        let returned_id = sink_loop(sink, rx, ChipId::from(1), device_client).await;
         assert_eq!(returned_id, ChipId::from(1));
+        assert_eq!(table.snapshot().as_slice(), &[]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sink_loop_expected_disconnect_kinds_record_no_error_stat() {
+        netsim_testing::setup(None);
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let (table, _guard) = isolated_error_stats();
+            let (_device_actor, device_client) = device_actor::new();
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(Bytes::from_static(b"packet")).await.expect("send packet");
+
+            let returned_id =
+                sink_loop(failing_packet_sink(kind), rx, ChipId::from(1), device_client).await;
+            assert_eq!(returned_id, ChipId::from(1));
+            assert_eq!(table.snapshot().as_slice(), &[], "unexpected stat for {kind:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sink_loop_unexpected_io_error_records_sink_task_failed() {
+        netsim_testing::setup(None);
+        let (table, _guard) = isolated_error_stats();
+        let (_device_actor, device_client) = device_actor::new();
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Bytes::from_static(b"packet")).await.expect("send packet");
+
+        let returned_id = sink_loop(
+            failing_packet_sink(io::ErrorKind::PermissionDenied),
+            rx,
+            ChipId::from(1),
+            device_client,
+        )
+        .await;
+        assert_eq!(returned_id, ChipId::from(1));
+        assert_eq!(table.snapshot().as_slice(), &[(crate::err::Code::SinkTaskFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sink_loop_shutdown_suppresses_sink_task_failed() {
+        netsim_testing::setup(None);
+        let (table, _guard) = isolated_error_stats();
+        let (device_actor, device_client) = device_actor::new();
+        drop(device_actor);
+        let _ = device_client.shutdown().await;
+        assert!(device_client.is_shutting_down());
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Bytes::from_static(b"packet")).await.expect("send packet");
+
+        let returned_id = sink_loop(
+            failing_packet_sink(io::ErrorKind::PermissionDenied),
+            rx,
+            ChipId::from(1),
+            device_client,
+        )
+        .await;
+        assert_eq!(returned_id, ChipId::from(1));
+        assert_eq!(table.snapshot().as_slice(), &[]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn test_sink_loop_clean_eof_closes_sink() {
+        netsim_testing::setup(None);
+        let (table, _guard) = isolated_error_stats();
+        let (_device_actor, device_client) = device_actor::new();
         let closed = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let sink: netsim_model::PacketSink = Box::pin(
-            CloseFlagSink { closed: Arc::clone(&closed) }.sink_map_err(std::io::Error::other),
+            CloseFlagSink { closed: Arc::clone(&closed), sent: Arc::clone(&sent) }
+                .sink_map_err(std::io::Error::other),
         );
         let (tx, rx) = mpsc::channel(4);
 
         tx.send(Bytes::from_static(b"packet")).await.expect("send packet");
         drop(tx);
 
-        let returned_id = sink_loop(sink, rx, ChipId::from(1)).await;
+        let returned_id = sink_loop(sink, rx, ChipId::from(1), device_client).await;
         assert_eq!(returned_id, ChipId::from(1));
+        assert_eq!(sent.lock().as_slice(), &[Bytes::from_static(b"packet")]);
         assert!(closed.load(Ordering::SeqCst));
+        assert_eq!(table.snapshot().as_slice(), &[]);
+    }
+
+    #[test]
+    fn test_send_ll_full_records_error_stat() {
+        let (table, _guard) = isolated_error_stats();
+
+        let (ll_tx, _ll_rx) = mpsc::channel(1);
+        let callbacks = HciCallbacks::with_ll(ChipId::from(1), ll_tx);
+
+        callbacks.on_receive_ll(0, &[0x01], Phy::LowEnergy, 0);
+        callbacks.on_receive_ll(0, &[0x02], Phy::LowEnergy, 0);
+
+        assert_eq!(table.snapshot(), vec![(crate::err::Code::LlPacketSendFailed as u32, 1)]);
     }
 }

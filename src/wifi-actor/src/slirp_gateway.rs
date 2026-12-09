@@ -231,14 +231,16 @@ mod tests {
 
     #[test]
     fn test_handle_incoming_packet_too_short_records_error_stat() {
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
 
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(MockClock::new()));
+        let clock = Arc::new(MockClock::new());
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn crate::Clock>);
         let debug = Arc::new(DebugArgs::default());
-        let mut medium = Medium::new(Arc::clone(&key_store), wifi_stats, debug);
+        let mut medium = Medium::new(Arc::clone(&key_store), wifi_stats, clock, debug);
         let gateway = SlirpGateway::new(None);
         let mut out_queue = Vec::new();
 
@@ -270,34 +272,9 @@ mod tests {
         assert_eq!(debug_count, 1, "unknown station unicast drop should log debug");
     }
 
-    struct NoopContext;
-
-    impl actor_framework::Context<WifiActor> for NoopContext {
-        fn set_interval(&mut self, _duration: std::time::Duration) {}
-        fn add_stream(&mut self, _id: ChipId, _stream: actor_framework::BoxStream) {}
-        fn remove_stream(&mut self, _id: ChipId) {}
-        fn add_typed_stream(
-            &mut self,
-            _id: usize,
-            _stream: actor_framework::BoxTypedStream<bytes::Bytes>,
-        ) {
-        }
-        fn remove_typed_stream(&mut self, _id: usize) {}
-        fn spawn(&mut self, _id: ChipId, _task: futures::future::BoxFuture<'static, ChipId>) {}
-        fn abort(&mut self, _id: ChipId) {}
-        fn shutdown(&mut self) {}
-        fn run_later(
-            &mut self,
-            _duration: std::time::Duration,
-            _f: actor_framework::TimerCallback<WifiActor>,
-        ) -> actor_framework::TimerKey {
-            unimplemented!()
-        }
-        fn cancel_timer(&mut self, _key: actor_framework::TimerKey) {}
-    }
-
     #[tokio::test]
     async fn test_on_start_register_failed_records_error_stat() {
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
@@ -306,7 +283,7 @@ mod tests {
         drop(slirp_runner);
 
         let mut gateway = SlirpGateway::new(Some(slirp_client));
-        let mut ctx = NoopContext;
+        let mut ctx = crate::test_support::NoopContext;
 
         tracing::instrument::WithSubscriber::with_subscriber(
             gateway.on_start(&mut ctx),

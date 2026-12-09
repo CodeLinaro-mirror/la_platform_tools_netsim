@@ -549,6 +549,77 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_cell_service_execute_chip_not_found() {
+        let (server, addr, mut cell_rx, _) = setup_test_server().await;
+
+        let env = Arc::new(Environment::new(1));
+        let ch = ChannelBuilder::new(env).connect(&format!("localhost:{}", addr));
+        let client = CellServiceClient::new(ch);
+
+        tokio::spawn(async move {
+            if let Some(actor_framework::ResourceRequest::Action { id, action, respond_to }) =
+                cell_rx.recv().await
+            {
+                assert_eq!(id.unwrap().0, 99);
+                match action {
+                    CellAction::EndCall => {
+                        let _ = respond_to.send(Err(cell_actor::CellError::Chip(
+                            netsim_model::ChipError::ChipNotFound(netsim_model::ChipId(99)),
+                        )));
+                    }
+                    _ => panic!("Unexpected action"),
+                }
+            }
+        });
+
+        let mut req = ExecuteCellRequest::new();
+        req.id = 99;
+        req.set_end_call(netsim_proto::cell::EndCall::new());
+        let response = client.execute(&req);
+        assert!(response.is_err());
+        match response.unwrap_err() {
+            grpcio::Error::RpcFailure(status) => {
+                assert_eq!(status.code(), RpcStatusCode::NOT_FOUND);
+            }
+            err => panic!("Expected RpcFailure, got {:?}", err),
+        }
+
+        drop(server);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cell_service_execute_set_phone_number_forwards_action() {
+        let (server, addr, mut cell_rx, _) = setup_test_server().await;
+        let ch = ChannelBuilder::new(Arc::new(Environment::new(1)))
+            .connect(&format!("localhost:{addr}"));
+        let client = CellServiceClient::new(ch);
+
+        tokio::spawn(async move {
+            if let Some(actor_framework::ResourceRequest::Action { id, action, respond_to }) =
+                cell_rx.recv().await
+            {
+                assert_eq!(id.unwrap().0, 1);
+                match action {
+                    CellAction::SetPhoneNumber { number } => {
+                        assert_eq!(number, "+1 (650) 555-1234");
+                        let _ = respond_to.send(Ok(CellActionResult::Success));
+                    }
+                    _ => panic!("Unexpected action: {action:?}"),
+                }
+            }
+        });
+
+        let mut req = ExecuteCellRequest::new();
+        req.id = 1;
+        let mut set_num = netsim_proto::cell::SetPhoneNumber::new();
+        set_num.number = "+1 (650) 555-1234".to_string();
+        req.set_set_phone_number(set_num);
+        assert!(client.execute(&req).is_ok());
+
+        drop(server);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_nfc_service_get_status_list_success() {
         let (server, addr, _, mut nfc_rx) = setup_test_server().await;
 

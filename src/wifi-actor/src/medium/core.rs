@@ -18,6 +18,7 @@ use std::{
 };
 
 use ap_actor::SharedKeyStore;
+use netsim_model::ChipId;
 use netsim_packets::{HwsimFrame, MacAddress};
 use tracing::{info, warn};
 
@@ -25,7 +26,7 @@ use crate::{
     DebugArgs,
     error::WifiError,
     medium::types::{Client, Station, WifiResult},
-    stats::WifiStats,
+    stats::{Clock, WifiStats},
 };
 
 pub struct Medium {
@@ -37,6 +38,7 @@ pub struct Medium {
     pub(crate) simulate_ap_reflection: bool,
     pub(crate) key_store: Arc<SharedKeyStore>,
     pub wifi_stats: WifiStats,
+    pub(super) clock: Arc<dyn Clock>,
     pub(crate) debug: Arc<DebugArgs>,
     pub(crate) seq: std::sync::atomic::AtomicU16,
     pub(crate) active_p2p_groups: HashSet<MacAddress>,
@@ -50,7 +52,10 @@ impl std::fmt::Debug for Medium {
             .field("simulate_ap_reflection", &self.simulate_ap_reflection)
             .field("key_store", &self.key_store)
             .field("wifi_stats", &self.wifi_stats)
+            .field("clock", &self.clock)
             .field("debug", &self.debug)
+            .field("seq", &self.seq)
+            .field("active_p2p_groups", &self.active_p2p_groups)
             .finish()
     }
 }
@@ -61,6 +66,7 @@ impl Medium {
     pub fn new(
         key_store: Arc<SharedKeyStore>,
         wifi_stats: WifiStats,
+        clock: Arc<dyn Clock>,
         debug: Arc<DebugArgs>,
     ) -> Medium {
         Self {
@@ -69,6 +75,7 @@ impl Medium {
             simulate_ap_reflection: true,
             key_store,
             wifi_stats,
+            clock,
             debug,
             seq: std::sync::atomic::AtomicU16::new(100),
             active_p2p_groups: HashSet::new(),
@@ -153,6 +160,15 @@ impl Medium {
             .ok_or_else(|| WifiError::Internal(Box::from(format!("client {client_id} is missing"))))
     }
 
+    pub(crate) fn is_client_reachable_on_freq(
+        &self,
+        client_id: ChipId,
+        tx_freq: Option<u32>,
+    ) -> bool {
+        let now_ms = self.clock.now_millis();
+        self.clients.get(&client_id.0).is_some_and(|c| c.is_reachable_on_freq(tx_freq, now_ms))
+    }
+
     pub(crate) fn incr_tx(&mut self, client_id: u32) -> WifiResult<()> {
         self.clients.get_mut(&client_id).map_or(
             Err(WifiError::Internal(Box::from(format!(
@@ -178,11 +194,11 @@ impl Medium {
     }
 
     pub fn get_tx_count(&self, client_id: u32) -> u32 {
-        self.clients.get(&client_id).map(|c| c.tx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.tx_count)
     }
 
     pub fn get_rx_count(&self, client_id: u32) -> u32 {
-        self.clients.get(&client_id).map(|c| c.rx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.rx_count)
     }
 
     pub(crate) fn incr_p2p_tx(&mut self, client_id: u32) {
@@ -208,11 +224,11 @@ impl Medium {
     }
 
     pub fn get_p2p_tx_count(&self, client_id: u32) -> u64 {
-        self.clients.get(&client_id).map(|c| c.p2p_tx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.p2p_tx_count)
     }
 
     pub fn get_p2p_rx_count(&self, client_id: u32) -> u64 {
-        self.clients.get(&client_id).map(|c| c.p2p_rx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.p2p_rx_count)
     }
 }
 
@@ -233,10 +249,10 @@ mod tests {
 
         let key_store = Arc::new(SharedKeyStore::new());
         let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(clock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
 
-        let mut medium = Medium::new(key_store, wifi_stats, debug);
+        let mut medium = Medium::new(key_store, wifi_stats, clock, debug);
         let client_id = 1;
         medium.add(client_id);
 
@@ -271,10 +287,10 @@ mod tests {
 
         let key_store = Arc::new(ap_actor::SharedKeyStore::new());
         let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(clock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
 
-        let mut medium = Medium::new(key_store, wifi_stats, debug);
+        let mut medium = Medium::new(key_store, wifi_stats, clock, debug);
         let client_id = 1;
         let src_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
         let unknown_dest = MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0xFE]);
@@ -329,10 +345,10 @@ mod tests {
 
         let key_store = Arc::new(ap_actor::SharedKeyStore::new());
         let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(clock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
 
-        let mut medium = Medium::new(key_store, wifi_stats, debug);
+        let mut medium = Medium::new(key_store, wifi_stats, clock, debug);
 
         // Construct FTM Request Frame (Public Action 32)
         let mut req_frame = Vec::new();
@@ -374,15 +390,17 @@ mod tests {
         use crate::stats::SystemClock;
 
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(SystemClock));
+        let clock = Arc::new(SystemClock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
-        Medium::new(key_store, wifi_stats, debug)
+        Medium::new(key_store, wifi_stats, clock, debug)
     }
 
     fn record_error_stats(f: impl FnOnce()) -> Vec<(u32, u32)> {
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use tracing_subscriber::layer::SubscriberExt;
 
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));

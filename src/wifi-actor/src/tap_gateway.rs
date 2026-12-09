@@ -73,9 +73,7 @@ impl TapInterface {
             nix::fcntl::OFlag::O_RDWR,
             nix::sys::stat::Mode::empty(),
         )
-        .map_err(|e| {
-            WifiError::Internal(Box::from(format!("Failed to open /dev/net/tun: {}", e)))
-        })?;
+        .map_err(|e| WifiError::Internal(Box::from(format!("Failed to open /dev/net/tun: {e}"))))?;
 
         // Prepare ifreq
         // SAFETY: `libc::ifreq` is a C struct that is safe to zero-initialize.
@@ -91,14 +89,8 @@ impl TapInterface {
             *dest = libc::c_char::from_ne_bytes([b]);
         }
 
-        // Set flags
-        // SAFETY: Accessing union field to set flags.
-        // We cast the union to a short pointer because the field name `ifr_flags`
-        // might vary or be inaccessible in some libc versions/bindgen outputs.
-        unsafe {
-            let flags = (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short;
-            *(&raw mut if_req.ifr_ifru).cast::<libc::c_short>() = flags;
-        }
+        // Omit the 4-byte Linux tun_pi header so reads and writes carry raw Ethernet frames.
+        if_req.ifr_ifru.ifru_flags = (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short;
 
         // IOCTL
         // Define the ioctl using nix macro.
@@ -107,16 +99,16 @@ impl TapInterface {
         // SAFETY: `fd` is a valid open file descriptor for /dev/net/tun.
         // `if_req` is a valid libc::ifreq struct on the stack.
         unsafe { tunsetiff(fd.as_raw_fd(), std::ptr::from_ref(&if_req)) }
-            .map_err(|e| WifiError::Internal(Box::from(format!("Failed to TUNSETIFF: {}", e))))?;
+            .map_err(|e| WifiError::Internal(Box::from(format!("Failed to TUNSETIFF: {e}"))))?;
 
         // Set non-blocking
         let flags = nix::fcntl::fcntl(&fd, nix::fcntl::FcntlArg::F_GETFL)
-            .map_err(|e| WifiError::Internal(Box::from(format!("Failed to get flags: {}", e))))?;
+            .map_err(|e| WifiError::Internal(Box::from(format!("Failed to get flags: {e}"))))?;
 
         let oflag = nix::fcntl::OFlag::from_bits_truncate(flags) | nix::fcntl::OFlag::O_NONBLOCK;
 
         nix::fcntl::fcntl(&fd, nix::fcntl::FcntlArg::F_SETFL(oflag)).map_err(|e| {
-            WifiError::Internal(Box::from(format!("Failed to set non-blocking: {}", e)))
+            WifiError::Internal(Box::from(format!("Failed to set non-blocking: {e}")))
         })?;
 
         // Create File from OwnedFd
@@ -147,7 +139,7 @@ impl TapInterface {
                 Err(e) => Err(e),
             }) {
                 Ok(result) => return result,
-                Err(_would_block) => continue,
+                Err(_would_block) => {}
             }
         }
     }
@@ -163,7 +155,7 @@ impl TapInterface {
                 Err(e) => Err(e),
             }) {
                 Ok(result) => return result,
-                Err(_would_block) => continue,
+                Err(_would_block) => {}
             }
         }
     }
@@ -369,11 +361,10 @@ impl TapGateway {
             if let Err(e) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun")
             {
                 return Err(format!(
-                    r#"TAP configuration requested, but failed to access /dev/net/tun: {}.
+                    r"TAP configuration requested, but failed to access /dev/net/tun: {e}.
 Please ensure you have CAP_NET_ADMIN capabilities or access to /dev/net/tun.
 If running locally, you may need 'sudo' or group membership (e.g. 'cvdnetwork').
-If using Cuttlefish, please ensure your environment is correctly set up (e.g. 'launch_cvd' or 'cvd-host_package')."#,
-                    e
+If using Cuttlefish, please ensure your environment is correctly set up (e.g. 'launch_cvd' or 'cvd-host_package')."
                 ));
             }
 
@@ -383,9 +374,9 @@ If using Cuttlefish, please ensure your environment is correctly set up (e.g. 'l
                 // Check first index
                 let idx = *r.start();
                 if pattern.contains("%02d") {
-                    pattern.replace("%02d", &format!("{:02}", idx))
+                    pattern.replace("%02d", &format!("{idx:02}"))
                 } else {
-                    pattern.replace("%d", &format!("{}", idx))
+                    pattern.replace("%d", &format!("{idx}"))
                 }
             } else {
                 pattern
@@ -394,10 +385,9 @@ If using Cuttlefish, please ensure your environment is correctly set up (e.g. 'l
             info!("Validating TAP interface: {}", test_name);
             if let Err(e) = TapInterface::new(&test_name) {
                 return Err(format!(
-                    r#"TAP validation failed for interface '{}': {}.
+                    r"TAP validation failed for interface '{test_name}': {e}.
 If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
-(e.g. check 'ip link show {}')"#,
-                    test_name, e, test_name
+(e.g. check 'ip link show {test_name}')"
                 ));
             }
             info!("TAP validation succeeded for {}", test_name);
@@ -429,9 +419,9 @@ If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
         if self.pool_range.is_some() {
             // Pool mode: apply formatting
             if self.if_name_or_pattern.contains("%02d") {
-                return self.if_name_or_pattern.replace("%02d", &format!("{:02}", index));
+                return self.if_name_or_pattern.replace("%02d", &format!("{index:02}"));
             } else if self.if_name_or_pattern.contains("%d") {
-                return self.if_name_or_pattern.replace("%d", &format!("{}", index));
+                return self.if_name_or_pattern.replace("%d", &format!("{index}"));
             }
         }
         // Single mode or fallback: return raw name (ignoring index if not a pattern)
@@ -527,11 +517,11 @@ If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
             }
 
             let eth = ieee80211.to_ieee8023().map_err(|e| {
-                crate::error::WifiError::Frame(Box::from(format!("TAP conversion failed: {}", e)))
+                crate::error::WifiError::Frame(Box::from(format!("TAP conversion failed: {e}")))
             })?;
             let payload_len = eth.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN);
             let written = tap.write(&eth).await.map_err(|e| {
-                crate::error::WifiError::Network(Box::from(format!("TAP write failed: {}", e)))
+                crate::error::WifiError::Network(Box::from(format!("TAP write failed: {e}")))
             });
             written.map(|_| payload_len)
         }
@@ -703,11 +693,13 @@ mod tests {
 
         let gw = TapGateway::new("test-tap".to_string());
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(MockClock::new()));
+        let clock = Arc::new(MockClock::new());
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn crate::Clock>);
         let mut medium =
-            Medium::new(Arc::clone(&key_store), wifi_stats, Arc::new(DebugArgs::default()));
+            Medium::new(Arc::clone(&key_store), wifi_stats, clock, Arc::new(DebugArgs::default()));
         let mut out_queue = Vec::new();
 
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
@@ -769,6 +761,7 @@ mod tests {
             false,
         );
 
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
@@ -812,6 +805,7 @@ mod tests {
         sock.set_nonblocking(true).unwrap();
         let rx_file = std::fs::File::from(OwnedFd::from(sock));
 
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));

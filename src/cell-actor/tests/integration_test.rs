@@ -51,6 +51,11 @@ const CMGW_PROMPT: &str = "> ";
 const CMGW_INDEX_1_RESP: &str = "+CMGW: 1\r\nOK\r\n";
 const CMEE_DISABLED_RESP: &str = "+CMEE: 0\r\nOK\r\n";
 const CME_NO_NETWORK_RESP: &str = "+CME ERROR: 30\r\n";
+const AT_CRSM_READ_MSISDN_CMD: &str = "AT+CRSM=178,28480,1,4,28\r\n";
+const EXPECTED_NANP_MSISDN_CRSM_RESP: &str =
+    "+CRSM: 144,0,FFFFFFFFFFFFFFFFFFFFFFFFFFFF07915155214365F7FFFFFFFFFFFF\r\nOK\r\n";
+const EXPECTED_DEFAULT_MSISDN_CRSM_RESP: &str =
+    "+CRSM: 144,0,FFFFFFFFFFFFFFFFFFFFFFFFFFFF07915155251100F1FFFFFFFFFFFF\r\nOK\r\n";
 
 /// Scenario: Creating a cellular chip initializes an active idle modem in the actor
 #[tokio::test]
@@ -96,9 +101,9 @@ async fn test_stream_error_triggers_delete() {
     world.then_device_notified_chip_removed(3).await;
 }
 
-/// Scenario: A host sink error event removes the cellular chip and notifies the device actor
+/// Scenario: A host sink error event logs a warning without deleting the cellular chip
 #[tokio::test]
-async fn test_sink_error_triggers_delete() {
+async fn test_sink_error_event_does_not_delete_chip() {
     let mut world = World::new().await;
 
     // Given an active cellular chip 4 in the idle state
@@ -108,9 +113,27 @@ async fn test_sink_error_triggers_delete() {
     // When the modem simulator emits a sink error for chip 4
     world.when_host_emits_sink_error(4);
 
-    // Then the device actor is notified and chip 4 is no longer found
-    world.then_device_notified_chip_removed(4).await;
-    world.then_chip_not_found(4).await;
+    // Then the guest sink stays open and chip 4 remains idle and responsive to AT commands
+    world.then_guest_receives_no_packet(4).await;
+    world.then_cell_state_is(4, "idle").await;
+    world.when_guest_sends(4, AT_CMD).await;
+    world.then_guest_receives_exact_packet(4, OK_RESP).await;
+}
+
+/// Scenario: A packet sink send error exits the forwarder and removes the cellular chip
+#[tokio::test]
+async fn test_packet_sink_send_error_deletes_chip() {
+    let mut world = World::new().await;
+
+    // Given an active cellular chip backed by a SinkMapErr-wrapped broken sink
+    world.given_cell_chip_with_broken_sink(CHIP_1).await;
+
+    // When the guest sends a single-response AT command so the forwarder writes to the sink
+    world.when_guest_sends(CHIP_1, AT_CMD).await;
+
+    // Then the device actor is notified and the chip is removed
+    world.then_device_notified_chip_removed(CHIP_1).await;
+    world.then_chip_not_found(CHIP_1).await;
 }
 
 /// Scenario: Sending an AT command over the guest packet stream returns the modem response on the guest sink
@@ -1053,4 +1076,109 @@ async fn test_negative_create_duplicate_missing_streams_and_invalid_actions() {
 
     // Then each invalid request returns the expected validation error
     world.then_last_error_contains("ber out of range");
+}
+
+/// Scenario: Configured startup phone_number populates EF_MSISDN while None
+/// uses default MSISDN
+#[tokio::test]
+async fn test_create_chip_with_configured_phone_number() {
+    let mut world = World::new().await;
+
+    // Given chip 1 created with explicit phone_number and chip 2 with
+    // phone_number: None
+    world.given_cell_chip_with_phone_number(CHIP_1, Some("15551234567")).await;
+    world.given_cell_chip_with_phone_number(CHIP_2, None).await;
+
+    // When the guest queries EF_MSISDN via AT+CRSM on both chips
+    world.when_guest_sends(CHIP_1, AT_CRSM_READ_MSISDN_CMD).await;
+    world.when_guest_sends(CHIP_2, AT_CRSM_READ_MSISDN_CMD).await;
+
+    // Then chip 1 returns the configured MSISDN and chip 2 returns the default
+    // MSISDN
+    world.then_guest_receives_exact_packet(CHIP_1, EXPECTED_NANP_MSISDN_CRSM_RESP).await;
+    world.then_guest_receives_exact_packet(CHIP_2, EXPECTED_DEFAULT_MSISDN_CRSM_RESP).await;
+}
+
+/// Scenario: Invalid startup phone_number fails with InvalidConfig and
+/// releases the SLIRP lease
+#[tokio::test]
+async fn test_create_chip_with_invalid_phone_number_releases_slirp_lease() {
+    // Given a cell actor with dynamic_slirp_lease enabled and no active chips
+    let goldfish_quirks = Quirks { dynamic_slirp_lease: true, ..Default::default() };
+    let mut world = World::new().await;
+
+    // When creating chip 1 with an invalid phone_number (>15 digits)
+    world.when_try_create_chip_with_phone_number(CHIP_1, goldfish_quirks, "1234567890123456").await;
+
+    // Then creation fails with InvalidConfig, closes the guest stream, and
+    // frees the SLIRP lease
+    world.then_last_error_is_invalid_config();
+    world.then_failed_create_closed_guest_stream();
+    world.then_chip_count_is(0).await;
+    world.then_slirp_allocates_ipv4_lease(CHIP_2, SLIRP_FIRST_V4).await;
+}
+
+/// Scenario: Runtime SetPhoneNumber routes peer voice calls to the updated
+/// number
+#[tokio::test]
+async fn test_runtime_set_phone_number_routes_peer_calls() {
+    let mut world = World::new().await;
+
+    // Given two registered cellular chips with initial phone numbers
+    world.given_cell_chip_with_phone_number(CHIP_1, Some("15551234567")).await;
+    world.given_cell_chip_with_phone_number(CHIP_2, Some("15550000002")).await;
+    world.given_voice_registered_home(CHIP_1).await;
+    world.given_voice_registered_home(CHIP_2).await;
+
+    // When SetPhoneNumber updates chip 1 to "+44 7911 123456" and chip 2 dials
+    // "+447911123456"
+    world.when_set_phone_number(CHIP_1, "+44 7911 123456").await;
+    world.when_guest_dials(CHIP_2, "+447911123456").await;
+
+    // Then chip 2 receives OK and chip 1 receives RING
+    world.then_guest_receives_exact_packet(CHIP_2, OK_RESP).await;
+    world.then_guest_receives_exact_packet(CHIP_1, RING_URC).await;
+}
+
+/// Scenario: Rejecting a SetPhoneNumber action when the phone number is invalid
+#[tokio::test]
+async fn test_set_phone_number_invalid_number() {
+    let mut world = World::new().await;
+
+    // Given an active cellular chip 1
+    world.given_cell_chip(CHIP_1).await;
+
+    // When SetPhoneNumber is called with alphabetic characters in the number
+    world
+        .when_try_action_on_chip(CHIP_1, CellAction::SetPhoneNumber { number: "123abc".into() })
+        .await;
+
+    // Then the action fails with an invalid phone number error
+    world.then_last_error_contains("invalid phone number");
+    world.then_last_error_is_invalid_arguments();
+}
+
+/// Scenario: Rejecting a SetPhoneNumber action when another chip uses the
+/// number
+#[tokio::test]
+async fn test_set_phone_number_duplicate_number() {
+    let mut world = World::new().await;
+
+    // Given two active cellular chips with distinct phone numbers
+    world.given_cell_chip_with_phone_number(CHIP_1, Some("15550000002")).await;
+    world.given_cell_chip_with_phone_number(CHIP_2, Some("15551234567")).await;
+
+    // When SetPhoneNumber assigns chip 1's number to chip 2
+    world
+        .when_try_action_on_chip(
+            CHIP_2,
+            CellAction::SetPhoneNumber { number: "+1 555-000-0002".into() },
+        )
+        .await;
+
+    // Then the action fails with InvalidArguments and chip 2 keeps its number
+    world.then_last_error_contains("already assigned");
+    world.then_last_error_is_invalid_arguments();
+    world.when_guest_sends(CHIP_2, AT_CRSM_READ_MSISDN_CMD).await;
+    world.then_guest_receives_exact_packet(CHIP_2, EXPECTED_NANP_MSISDN_CRSM_RESP).await;
 }

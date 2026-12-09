@@ -56,9 +56,13 @@ netsim_rust_library(
     }),
     crate_name = "packet_stream",
     edition = "2024",
+    pedantic_clippy = True,
     proc_macro_deps = [
         "@async-trait",
     ],
     select_deps = SELECT_DEPS,
+    test_deps = [
+        "//src/common",
+    ],
     deps = DEPS,
 )

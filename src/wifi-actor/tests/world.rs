@@ -26,10 +26,11 @@ use device_api::{DeviceAction, DeviceId};
 use netsim_model::{ChipClient, ChipCreate, ChipId, ChipUpdate, PoseUpdate, Position};
 use netsim_packets::{
     ActionHeader, BeaconFixedFields, DHCP_SERVER_PORT, DataSubType, EthernetFrame,
-    FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimCmd, HwsimFrame, HwsimMsg,
-    IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header, MacAddr, MacAddress,
-    MacHeader3Addr, NlMsgHdr, PacketBuilder, SequenceControl, UdpHeader, category, ether_type,
-    management_subtype, public_action, tags, write_ie,
+    FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimAttrSet, HwsimCmd,
+    HwsimFrame, HwsimMsg, IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header, MacAddr,
+    MacAddress, MacHeader3Addr, NlMsgHdr, PacketBuilder, SIFS_DURATION_PICOSECONDS,
+    SequenceControl, UdpHeader, category, decode_timestamp_48bit, ether_type, management_subtype,
+    p2p, public_action, tags, write_ie,
 };
 use slirp_actor::SlirpActor;
 use tokio::sync::mpsc;
@@ -42,6 +43,7 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::hwsim_helper::wrap_ethernet_in_hwsim;
 
 pub const AP_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
 
 struct LogCaptureLayer {
     logs: Arc<Mutex<Vec<(tracing::Level, String)>>>,
@@ -88,7 +90,6 @@ pub struct ChipChannels {
 }
 
 pub async fn recv_next_tx_info_ack(chip: &mut ChipChannels) -> bool {
-    const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
     tokio::pin!(timeout);
 
@@ -103,11 +104,52 @@ pub async fn recv_next_tx_info_ack(chip: &mut ChipChannels) -> bool {
                     return (flags & HWSIM_TX_STAT_ACK) != 0;
                 }
             }
-            _ = &mut timeout => {
+            () = &mut timeout => {
                 panic!("Timeout waiting for TxInfoFrame on chip {}", chip.id);
             }
         }
     }
+}
+
+async fn recv_next_hwsim_msg(chip: &mut ChipChannels, context: &str) -> HwsimMsg {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let pkt_bytes = chip
+            .stream_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| panic!("stream closed while waiting for {context}"));
+        HwsimMsg::decode_full(&pkt_bytes)
+            .unwrap_or_else(|e| panic!("Failed to decode HwsimMsg for {context}: {e:?}"))
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Timeout waiting for {context} on chip {}", chip.id))
+}
+
+/// Requires the immediate next frame to be `TxInfoFrame` so tests verify the
+/// ACK precedes FTM responses (unlike `recv_next_tx_info_ack`).
+async fn recv_tx_info_acked(chip: &mut ChipChannels, context: &str) -> bool {
+    let hwsim_msg = recv_next_hwsim_msg(chip, context).await;
+    assert_eq!(hwsim_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::TxInfoFrame, "Expected TxInfoFrame");
+    let attrs = HwsimAttrSet::parse(&hwsim_msg.attributes).expect("Failed to parse attributes");
+    (attrs.flags.expect("Expected flags attribute in TxInfoFrame") & HWSIM_TX_STAT_ACK) != 0
+}
+
+pub(crate) fn decode_ftm_response(
+    frame: &[u8],
+    context: &str,
+) -> (MacHeader3Addr, FineTimingMeasurement) {
+    let (mac, action_payload) =
+        MacHeader3Addr::read_from_prefix(frame).expect("Valid 802.11 header");
+    let (action_hdr, ftm_bytes) =
+        ActionHeader::ref_from_prefix(action_payload).expect("Valid Action header");
+    assert_eq!(action_hdr.category, category::PUBLIC, "Expected category PUBLIC for {context}");
+    assert_eq!(
+        action_hdr.action,
+        public_action::FINE_TIMING_MEASUREMENT,
+        "Expected FINE_TIMING_MEASUREMENT for {context}"
+    );
+    let (ftm, _rest) = FineTimingMeasurement::ref_from_prefix(ftm_bytes).expect("Valid FTM frame");
+    (mac, *ftm)
 }
 
 pub struct World {
@@ -124,15 +166,61 @@ pub struct World {
     pub shared_keys: std::sync::Arc<ap_actor::SharedKeyStore>,
     pub error_stats: std::sync::Arc<ErrorStatsTable>,
     lifecycle_and_error_logs: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+    host_mdns_addr: Option<std::net::SocketAddr>,
     #[cfg(target_os = "linux")]
     pub gateway_downlink_tx: Option<mpsc::UnboundedSender<Bytes>>,
 }
 
-const WIFI_CHANNEL_1_FREQ_MHZ: u32 = 2412;
+pub const WIFI_CHANNEL_1_FREQ_MHZ: u32 = 2412;
+pub const WIFI_CHANNEL_6_FREQ_MHZ: u32 = 2437;
+pub const WIFI_CHANNEL_11_FREQ_MHZ: u32 = 2462;
+pub const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
+pub const P2P_GROUP_CAP_NONE: u8 = 0x00;
+pub const P2P_GROUP_CAP_GO: u8 = 0x01;
+const P2P_ATTR_CAPABILITY: u8 = 2;
+const P2P_CAP_ATTR_LEN: u8 = 2;
+const P2P_DEV_CAP_NONE: u8 = 0x00;
+const P2P_ATTR_LISTEN_CHANNEL: u8 = 6;
+const P2P_LISTEN_CH_ATTR_LEN: u8 = 5;
+const P2P_LISTEN_COUNTRY: [u8; 3] = [b'X', b'X', 0x04];
+const P2P_OPERATING_CLASS_24GHZ: u8 = 81;
+const P2P_TEST_BSSID: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+const LLC_SNAP_IPV4_HEADER: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+const HOSTED_AP_QOS_DATA_PAYLOAD: [u8; 2] = [0x01, 0x02];
+const FTM_TRIGGER_STOP: u8 = 0;
 const FTM_TRIGGER_START: u8 = 1;
 const FC_TYPE_SHIFT: u16 = 2;
 const FC_SUBTYPE_SHIFT: u16 = 4;
 const RTM_NEWLINK: u16 = 16;
+
+fn build_p2p_mgmt_frame(
+    subtype: u8,
+    dst: [u8; 6],
+    src: [u8; 6],
+    bssid: [u8; 6],
+    body: &[u8],
+) -> Ieee80211 {
+    let header = MacHeader3Addr::new(
+        FrameControl::new(u16::from(subtype) << FC_SUBTYPE_SHIFT),
+        0,
+        MacAddress::new(dst),
+        MacAddress::new(src),
+        MacAddress::new(bssid),
+        SequenceControl::new(0),
+    );
+    let raw = [header.as_bytes(), body].concat();
+    Ieee80211::decode(&raw).unwrap()
+}
+
+fn build_p2p_ie(attrs: &[u8]) -> Vec<u8> {
+    let len = u8::try_from(p2p::OUI.len() + 1 + attrs.len()).unwrap();
+    [&[tags::VENDOR_SPECIFIC, len][..], &p2p::OUI, &[p2p::OUI_TYPE], attrs].concat()
+}
+
+fn build_p2p_mgmt_with_fixed_params_body(group_cap: u8) -> Vec<u8> {
+    let cap_attr = [P2P_ATTR_CAPABILITY, P2P_CAP_ATTR_LEN, 0, P2P_DEV_CAP_NONE, group_cap];
+    [&[0u8; size_of::<BeaconFixedFields>()][..], &build_p2p_ie(&cap_attr)].concat()
+}
 
 impl World {
     pub async fn new() -> Self {
@@ -182,6 +270,16 @@ impl World {
         Self::new_internal_with_error_stats(None, true).await
     }
 
+    pub(crate) async fn new_with_host_mdns_forwarder() -> Self {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("Failed to bind loopback host mDNS socket");
+        let addr = socket.local_addr().expect("Failed to read loopback mDNS local_addr");
+        let mut world = Self::new_internal_with_options(None, false, Some(socket)).await;
+        world.host_mdns_addr = Some(addr);
+        world
+    }
+
     #[cfg(target_os = "linux")]
     pub async fn with_tap_gateway_error_stats() -> Self {
         let (harness, downlink_tx) = TapDownlinkHarness::new();
@@ -193,6 +291,14 @@ impl World {
     async fn new_internal_with_error_stats(
         gateway: Option<Box<dyn wifi_actor::GatewayTrait>>,
         record_error_stats: bool,
+    ) -> Self {
+        Self::new_internal_with_options(gateway, record_error_stats, None).await
+    }
+
+    async fn new_internal_with_options(
+        gateway: Option<Box<dyn wifi_actor::GatewayTrait>>,
+        record_error_stats: bool,
+        host_mdns_socket: Option<tokio::net::UdpSocket>,
     ) -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         // Setup dependencies
@@ -259,7 +365,7 @@ impl World {
 
         let mock_clock = std::sync::Arc::new(wifi_actor::MockClock::new());
 
-        let wifi_actor_impl = if let Some(gw) = gateway {
+        let mut wifi_actor_impl = if let Some(gw) = gateway {
             WifiActor::new_with_gateway(
                 Some(spying_ap_client_arc.clone()),
                 gw,
@@ -279,6 +385,9 @@ impl World {
                 false,
             )
         };
+        if let Some(socket) = host_mdns_socket {
+            wifi_actor_impl = wifi_actor_impl.with_host_mdns_socket(socket);
+        }
 
         let error_stats = Arc::new(ErrorStatsTable::new());
         let (wifi_runner, wifi_client) = wifi_actor::new();
@@ -308,16 +417,10 @@ impl World {
         }
 
         // Wait for registration to capture the injector
-        let ap_injector = match tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            capture_rx.recv(),
-        )
-        .await
-        {
-            Ok(Some(sink)) => sink,
-            _ => {
-                panic!("Failed to capture AP injection sink via MockApClient::register");
-            }
+        let Ok(Some(ap_injector)) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), capture_rx.recv()).await
+        else {
+            panic!("Failed to capture AP injection sink via MockApClient::register");
         };
 
         Self {
@@ -333,6 +436,7 @@ impl World {
             shared_keys,
             error_stats,
             lifecycle_and_error_logs,
+            host_mdns_addr: None,
             #[cfg(target_os = "linux")]
             gateway_downlink_tx: None,
         }
@@ -356,7 +460,7 @@ impl World {
                 break;
             }
             if start.elapsed() > timeout {
-                panic!("Timed out waiting for info log: '{}'", expected_info);
+                panic!("Timed out waiting for info log: '{expected_info}'");
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -372,9 +476,7 @@ impl World {
             .collect();
         assert!(
             error_logs.is_empty(),
-            "Found unexpected delete error log after {}: {:?}",
-            context,
-            error_logs
+            "Found unexpected delete error log after {context}: {error_logs:?}"
         );
     }
 
@@ -399,7 +501,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for NotifyChipRemoved for chip {expected_chip_id}");
                 }
             }
@@ -442,7 +544,7 @@ impl World {
 
     pub async fn then_mock_gateway_stream_closes_without_delete_error(&self) {
         self.wait_for_lifecycle_info_and_assert_no_delete_error(
-            &format!("Stream closed for chip {}", MOCK_GATEWAY_STREAM_ID),
+            &format!("Stream closed for chip {MOCK_GATEWAY_STREAM_ID}"),
             "mock gateway stream closes",
         )
         .await;
@@ -770,7 +872,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for Association Response on chip {}", chip.id);
                 }
             }
@@ -796,8 +898,7 @@ impl World {
                     {
                         assert!(
                             !ieee.needs_decryption(),
-                            "Management frame stype {} should not be encrypted",
-                            expected_stype
+                            "Management frame stype {expected_stype} should not be encrypted"
                         );
                         let payload = ieee.get_payload();
                         let (_, ies) = BeaconFixedFields::ref_from_prefix(&payload)
@@ -813,7 +914,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timeout waiting for plaintext mgmt frame stype {} on chip {}",
                         expected_stype, chip.id
@@ -842,14 +943,13 @@ impl World {
                          if eth.len() >= expected_bytes.len() && eth.windows(expected_bytes.len()).any(|w| w == expected_bytes) {
                             info!("Chip {} received expected payload!", chip.id);
                             return;
-                        } else {
-                            warn!("Chip {} received payload mismatch", chip.id);
                         }
+                        warn!("Chip {} received payload mismatch", chip.id);
                     } else {
                          error!("Chip {} received non-ethernet or invalid packet", chip.id);
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for payload on chip {}", chip.id);
                 }
             }
@@ -877,9 +977,8 @@ impl World {
                             if eth.len() >= 6 && eth[0..6] == expected_dst {
                                 info!("Chip {} received expected payload AND mac matches!", chip.id);
                                 return;
-                            } else {
-                                warn!("Chip {} received payload match but MAC mismatch. Got {:?}, expected {:?}", chip.id, &eth[0..6], expected_dst);
                             }
+                            warn!("Chip {} received payload match but MAC mismatch. Got {:?}, expected {:?}", chip.id, &eth[0..6], expected_dst);
                         } else {
                             warn!("Chip {} received payload mismatch", chip.id);
                         }
@@ -887,7 +986,7 @@ impl World {
                          error!("Chip {} received non-ethernet or invalid packet", chip.id);
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for payload on chip {}", chip.id);
                 }
             }
@@ -1021,7 +1120,7 @@ impl World {
                     let preview = if len > 10 { &packet[0..10] } else { &packet[..] };
                     panic!("Chip {} received a packet (len={}, bytes={:?}) but expected nothing", chip.id, len, preview);
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     // Success
                     return;
                 }
@@ -1054,7 +1153,7 @@ impl World {
         let bssid = da;
 
         let fc_val =
-            ((frame_type as u16) << FC_TYPE_SHIFT) | ((subtype as u16) << FC_SUBTYPE_SHIFT);
+            ((frame_type as u16) << FC_TYPE_SHIFT) | (u16::from(subtype) << FC_SUBTYPE_SHIFT);
         let fc = FrameControl::new(fc_val);
         let header = MacHeader3Addr::new(fc, 0, da, sa, bssid, SequenceControl::new(0));
 
@@ -1080,12 +1179,8 @@ impl World {
             .expect("Failed to send 3-address station frame");
     }
 
-    pub async fn when_chip_transmits_ftm_request(
-        &mut self,
-        sender_idx: usize,
-        receiver_idx: usize,
-    ) {
-        let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START];
+    async fn transmit_ftm_request(&mut self, sender_idx: usize, receiver_idx: usize, trigger: u8) {
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, trigger];
         self.transmit_3addr_station_frame(
             sender_idx,
             receiver_idx,
@@ -1096,87 +1191,35 @@ impl World {
         .await;
     }
 
+    pub async fn when_chip_transmits_ftm_request(
+        &mut self,
+        sender_idx: usize,
+        receiver_idx: usize,
+    ) {
+        self.transmit_ftm_request(sender_idx, receiver_idx, FTM_TRIGGER_START).await;
+    }
+
+    pub(crate) async fn when_chip_transmits_ftm_stop_request(
+        &mut self,
+        sender_idx: usize,
+        receiver_idx: usize,
+    ) {
+        self.transmit_ftm_request(sender_idx, receiver_idx, FTM_TRIGGER_STOP).await;
+    }
+
     pub async fn then_chip_receives_ftm_measurement_rtt_ps(
         &mut self,
         chip_idx: usize,
         expected_rtt_ps: u64,
         tolerance_ps: u64,
     ) {
-        let chip = &mut self.chips[chip_idx];
-        let timeout = tokio::time::sleep(std::time::Duration::from_millis(3000));
-        tokio::pin!(timeout);
-
-        let mut received_frames: Vec<Ieee80211> = Vec::new();
-
-        loop {
-            tokio::select! {
-                Some(bytes) = chip.stream_rx.recv() => {
-                    if let Ok(msg) = HwsimMsg::decode_full(&bytes)
-                        && usize::try_from(msg.nl_hdr.nlmsg_len) == Ok(bytes.len())
-                    {
-                        if msg.hwsim_hdr.hwsim_cmd != HwsimCmd::Frame {
-                            continue;
-                        }
-                        if let Ok(frame) = HwsimFrame::parse(&msg) {
-                            received_frames.push(frame.ieee80211);
-                        }
-                    } else if let Ok(frame) = Ieee80211::decode(&bytes) {
-                        received_frames.push(frame);
-                    }
-
-                    if received_frames.len() == 2 {
-                        break;
-                    }
-                }
-                _ = &mut timeout => {
-                    panic!(
-                        "Timed out waiting for FTM measurement responses (received {} frames)",
-                        received_frames.len()
-                    );
-                }
-            }
-        }
-
-        let initial_payload = received_frames[0].get_payload();
-        let (initial_action_hdr, initial_rest) =
-            ActionHeader::ref_from_prefix(&initial_payload).expect("Initial ActionHeader");
-        assert_eq!(initial_action_hdr.category, category::PUBLIC);
-        assert_eq!(initial_action_hdr.action, public_action::FINE_TIMING_MEASUREMENT);
-
-        let (initial_ftm, _) = FineTimingMeasurement::ref_from_prefix(initial_rest)
-            .expect("Initial FineTimingMeasurement");
-        let initial_tod = initial_ftm.tod;
-        let initial_toa = initial_ftm.toa;
-        assert_eq!(initial_tod, [0u8; 6], "Initial FTM frame should have zero TOD");
-        assert_eq!(initial_toa, [0u8; 6], "Initial FTM frame should have zero TOA");
-
-        let meas_payload = received_frames[1].get_payload();
-        let (meas_action_hdr, meas_rest) =
-            ActionHeader::ref_from_prefix(&meas_payload).expect("Measurement ActionHeader");
-        assert_eq!(meas_action_hdr.category, category::PUBLIC);
-        assert_eq!(meas_action_hdr.action, public_action::FINE_TIMING_MEASUREMENT);
-
-        let (meas_ftm, _) = FineTimingMeasurement::ref_from_prefix(meas_rest)
-            .expect("Measurement FineTimingMeasurement");
-        let meas_tod = meas_ftm.tod;
-        let meas_toa = meas_ftm.toa;
-
-        let mut tod_buf = [0u8; 8];
-        tod_buf[..6].copy_from_slice(&meas_tod);
-        let t1 = u64::from_le_bytes(tod_buf);
-
-        let mut toa_buf = [0u8; 8];
-        toa_buf[..6].copy_from_slice(&meas_toa);
-        let t4 = u64::from_le_bytes(toa_buf);
-
-        let rtt = t4.saturating_sub(t1);
-        assert!(
-            rtt.abs_diff(expected_rtt_ps) <= tolerance_ps,
-            "RTT {} ps not within tolerance {} ps of expected {} ps",
-            rtt,
+        self.then_chip_receives_ftm_responses_with_responder(
+            chip_idx,
+            expected_rtt_ps,
             tolerance_ps,
-            expected_rtt_ps
-        );
+            None,
+        )
+        .await;
     }
 
     pub async fn when_chip_transmits_qos_cf_ack_with_ftm_bytes(
@@ -1230,7 +1273,7 @@ impl World {
                         }
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for data frame with subtype {:?} on chip {}", expected_subtype, chip.id);
                 }
             }
@@ -1287,8 +1330,20 @@ impl World {
         assert_eq!(self.error_stats.snapshot(), &[]);
     }
 
+    pub async fn given_two_chips_with_drained_rx(&mut self) {
+        let _ = self.given_a_chip(1).await;
+        let _ = self.given_a_chip(2).await;
+        self.when_chip_rx_is_drained(0).await;
+        self.when_chip_rx_is_drained(1).await;
+    }
+
     pub async fn when_chip_rx_is_drained(&mut self, chip_idx: usize) {
         while self.chips[chip_idx].stream_rx.try_recv().is_ok() {}
+    }
+
+    pub async fn then_chip_receives_tx_ack(&mut self, chip_idx: usize) {
+        let acked = recv_next_tx_info_ack(&mut self.chips[chip_idx]).await;
+        assert!(acked, "Expected TxInfoFrame ACK (HWSIM_TX_STAT_ACK set), but frame was NACKed");
     }
 
     pub async fn then_chip_receives_tx_nack(&mut self, chip_idx: usize) {
@@ -1297,6 +1352,186 @@ impl World {
             !acked,
             "Expected TxInfoFrame NACK (HWSIM_TX_STAT_ACK cleared), but frame was ACKed"
         );
+    }
+
+    async fn when_chip_sends_hwsim_bytes(&mut self, sender_idx: usize, bytes: Vec<u8>) {
+        self.chips[sender_idx].sink_tx.send(Bytes::from(bytes)).await.unwrap();
+    }
+
+    async fn when_chip_sends_ieee80211(
+        &mut self,
+        sender_idx: usize,
+        ieee: &Ieee80211,
+        dst_hwsim: [u8; 6],
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let msg = wifi_actor::create_hwsim_msg_from_frame(
+            ieee,
+            &MacAddress::new(dst_hwsim),
+            freq,
+            Some(&MacAddress::new(src_mac)),
+        )
+        .unwrap();
+        self.when_chip_sends_hwsim_bytes(sender_idx, msg.encode_to_vec().unwrap()).await;
+    }
+
+    pub async fn when_chip_sends_beacon(&mut self, chip_idx: usize, freq: u32) {
+        let mac = self.chips[chip_idx].mac;
+        let beacon = build_p2p_mgmt_frame(management_subtype::BEACON, BROADCAST_MAC, mac, mac, &[]);
+        self.when_chip_sends_ieee80211(chip_idx, &beacon, BROADCAST_MAC, freq).await;
+    }
+
+    pub async fn when_chip_sends_p2p_listen_probe_ch11(&mut self, chip_idx: usize, listen_ch: u8) {
+        let mac = self.chips[chip_idx].mac;
+        let [c0, c1, c2] = P2P_LISTEN_COUNTRY;
+        let body = build_p2p_ie(&[
+            P2P_ATTR_LISTEN_CHANNEL,
+            P2P_LISTEN_CH_ATTR_LEN,
+            0,
+            c0,
+            c1,
+            c2,
+            P2P_OPERATING_CLASS_24GHZ,
+            listen_ch,
+        ]);
+        let listen_probe = build_p2p_mgmt_frame(
+            management_subtype::PROBE_REQUEST,
+            BROADCAST_MAC,
+            mac,
+            BROADCAST_MAC,
+            &body,
+        );
+        self.when_chip_sends_ieee80211(
+            chip_idx,
+            &listen_probe,
+            BROADCAST_MAC,
+            WIFI_CHANNEL_11_FREQ_MHZ,
+        )
+        .await;
+    }
+
+    pub async fn when_chip_sends_scan_probe_request(
+        &mut self,
+        chip_idx: usize,
+        ssid: &[u8],
+        freq: u32,
+    ) {
+        let mac = self.chips[chip_idx].mac;
+        let ssid_body = [&[tags::SSID, u8::try_from(ssid.len()).unwrap()][..], ssid].concat();
+        let scan_probe = build_p2p_mgmt_frame(
+            management_subtype::PROBE_REQUEST,
+            BROADCAST_MAC,
+            mac,
+            BROADCAST_MAC,
+            &ssid_body,
+        );
+        self.when_chip_sends_ieee80211(chip_idx, &scan_probe, BROADCAST_MAC, freq).await;
+    }
+
+    pub async fn when_chip_sends_p2p_probe_response(
+        &mut self,
+        chip_idx: usize,
+        dst: [u8; 6],
+        group_cap: u8,
+        freq: u32,
+    ) {
+        let mac = self.chips[chip_idx].mac;
+        let body = build_p2p_mgmt_with_fixed_params_body(group_cap);
+        let probe_resp =
+            build_p2p_mgmt_frame(management_subtype::PROBE_RESPONSE, dst, mac, mac, &body);
+        self.when_chip_sends_ieee80211(chip_idx, &probe_resp, dst, freq).await;
+    }
+
+    pub async fn when_chip_sends_p2p_public_action(
+        &mut self,
+        sender_idx: usize,
+        dst: [u8; 6],
+        p2p_action_subtype: u8,
+        freq: u32,
+    ) {
+        let src = self.chips[sender_idx].mac;
+        let body = [
+            &[category::PUBLIC, public_action::VENDOR_SPECIFIC][..],
+            &p2p::OUI,
+            &[p2p::OUI_TYPE, p2p_action_subtype],
+        ]
+        .concat();
+        let action = build_p2p_mgmt_frame(management_subtype::ACTION, dst, src, dst, &body);
+        self.when_chip_sends_ieee80211(sender_idx, &action, dst, freq).await;
+    }
+
+    pub async fn then_chip_reachability_at(
+        &mut self,
+        sender_idx: usize,
+        dst_mac: [u8; 6],
+        now_ms: u64,
+        freq: u32,
+        expected_ack: bool,
+    ) {
+        self.given_mock_clock_millis(now_ms);
+        let src_mac = self.chips[sender_idx].mac;
+        let eth = Self::create_ethernet_frame(&src_mac, &dst_mac, b"Probe");
+        let msg = wrap_ethernet_in_hwsim(&eth, &P2P_TEST_BSSID, &dst_mac, &src_mac, freq).unwrap();
+        self.when_chip_sends_hwsim_bytes(sender_idx, msg).await;
+        let acked = recv_next_tx_info_ack(&mut self.chips[sender_idx]).await;
+        assert_eq!(acked, expected_ack, "t={now_ms}ms freq={freq}MHz");
+    }
+
+    pub(super) async fn when_chip_sends_hosted_ap_qos_data_pm0(
+        &mut self,
+        sender_idx: usize,
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let frame = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(DataSubType::QosData),
+            destination: MacAddress::new(AP_BSSID),
+            source: MacAddress::new(src_mac),
+            bssid: MacAddress::new(AP_BSSID),
+            duration_id: 0,
+            seq_ctrl: 1,
+            qos_ctrl: Some([0, 0]),
+            protected: 0,
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: [&LLC_SNAP_IPV4_HEADER[..], &HOSTED_AP_QOS_DATA_PAYLOAD].concat(),
+        };
+        let ieee: Ieee80211 = frame.try_into().unwrap();
+        self.when_chip_sends_ieee80211(sender_idx, &ieee, AP_BSSID, freq).await;
+    }
+
+    pub(super) async fn when_chip_sends_to_ap_ethernet(
+        &mut self,
+        sender_idx: usize,
+        dst_mac: [u8; 6],
+        payload: &[u8],
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let eth = Self::create_ethernet_frame(&src_mac, &dst_mac, payload);
+        let to_ds_msg = wrap_ethernet_in_hwsim(&eth, &AP_BSSID, &AP_BSSID, &src_mac, freq).unwrap();
+        self.when_chip_sends_hwsim_bytes(sender_idx, to_ds_msg).await;
+    }
+
+    pub(super) async fn when_chip_sends_non_tods_data(
+        &mut self,
+        sender_idx: usize,
+        dst_mac: [u8; 6],
+        bssid: [u8; 6],
+        payload: &[u8],
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let bytes = crate::hwsim_helper::build_ibss_data_hwsim(
+            src_mac, dst_mac, bssid, src_mac, freq, payload,
+        );
+        self.when_chip_sends_hwsim_bytes(sender_idx, bytes.to_vec()).await;
     }
 
     pub async fn then_other_errors_increased_by(&mut self, expected_increase: i32) {
@@ -1542,7 +1777,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for AP Beacon on chip {id_val}");
                 }
             }
@@ -1592,7 +1827,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timeout waiting for downlink payload {:?} on chip {id_val}",
                         std::str::from_utf8(expected_payload).unwrap_or("<binary>")
@@ -1643,7 +1878,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timeout waiting for IBSS payload {:?} on chip {id_val}",
                         std::str::from_utf8(expected_payload).unwrap_or("<binary>")
@@ -1665,7 +1900,6 @@ impl World {
         );
     }
 
-    #[cfg(target_os = "linux")]
     pub fn given_mock_clock_millis(&self, millis: u64) {
         self.mock_clock.store(millis);
     }
@@ -1699,7 +1933,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timed out waiting for downlink Ethernet frame on chip {}",
                         chip.id
@@ -1761,9 +1995,7 @@ impl World {
         assert_eq!(
             mapped,
             Some(MacAddress::new(expected_bssid)),
-            "Expected MAC {:02X?} to map to BSSID {:02X?}",
-            mac,
-            expected_bssid
+            "Expected MAC {mac:02X?} to map to BSSID {expected_bssid:02X?}"
         );
     }
 
@@ -1778,6 +2010,7 @@ impl World {
         let mut medium = wifi_actor::Medium::new(
             self.shared_keys.clone(),
             wifi_actor::WifiStats::new(self.mock_clock.clone()),
+            self.mock_clock.clone(),
             Arc::new(wifi_actor::DebugArgs::default()),
         );
         medium.add(chip_id);
@@ -1801,8 +2034,7 @@ impl World {
         );
         assert!(
             !out_queue.is_empty(),
-            "SlirpGateway::handle_incoming dropped downlink packet addressed to hw_mac {:02X?}",
-            hw_mac
+            "SlirpGateway::handle_incoming dropped downlink packet addressed to hw_mac {hw_mac:02X?}"
         );
         let (target_chip_id, delivered_hwsim) = &out_queue[0];
         assert_eq!(*target_chip_id, chip_id);
@@ -1987,7 +2219,7 @@ impl World {
                         }
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Guest chip {} did not receive UDP reply from Host via Slirp", chip.id);
                 }
             }
@@ -2095,14 +2327,10 @@ impl World {
                     if ieee.is_data()
                         && ieee.needs_decryption()
                         && ieee.get_destination() == MacAddress::new(chip_mac)
+                        && let Some(decrypted) = decrypt_ccmp_frame(&ieee, tk)
+                        && decrypted.windows(expected_bytes.len()).any(|w| w == expected_bytes)
                     {
-                        let store = ap_actor::SharedKeyStore::new();
-                        store.add_session(ieee.get_source(), tk.to_vec());
-                        if let Some(decrypted) = store.try_decrypt(&ieee)
-                            && decrypted.windows(expected_bytes.len()).any(|w| w == expected_bytes)
-                        {
-                            return;
-                        }
+                        return;
                     }
                 }
             }
@@ -2111,9 +2339,218 @@ impl World {
             panic!("Timeout waiting for encrypted M2U frame on chip {id_val}");
         });
     }
+
+    pub(crate) async fn when_host_emits_mdns_datagram(&self, payload: &[u8]) {
+        let target = self.host_mdns_addr.expect("Host mDNS forwarder not configured");
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("Failed to bind host mDNS sender socket");
+        sender.send_to(payload, target).await.expect("Failed to send host mDNS UDP datagram");
+    }
+
+    async fn recv_raw_chip_data_frame(&mut self, chip_id: ChipId) -> (Ieee80211, [u8; 6]) {
+        let chip = self.raw_chips.get_mut(&chip_id.0).expect("Chip not found");
+        let chip_mac = chip.mac;
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let bytes = chip.stream_rx.recv().await.expect("stream_rx closed");
+                if let Ok(hwsim_msg) = HwsimMsg::decode_full(&bytes)
+                    && hwsim_msg.hwsim_hdr.hwsim_cmd == HwsimCmd::Frame
+                    && let Ok(frame) = HwsimFrame::parse(&hwsim_msg)
+                {
+                    let ieee = frame.ieee80211;
+                    assert_eq!(
+                        ieee.get_fc() & FC_PROTOCOL_VERSION_MASK,
+                        0,
+                        "Received malformed 802.11 frame (fc={:#06x}); expected valid wireless frame",
+                        ieee.get_fc()
+                    );
+                    if ieee.is_data() {
+                        return ieee;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Timeout waiting for 802.11 Data frame on chip {}", chip_id.0));
+        (frame, chip_mac)
+    }
+
+    pub(crate) async fn then_raw_chip_receives_host_mdns_frame(
+        &mut self,
+        chip_id: ChipId,
+        expected_payload: &[u8],
+    ) {
+        let (ieee, chip_mac) = self.recv_raw_chip_data_frame(chip_id).await;
+        assert!(!ieee.needs_decryption(), "Expected plaintext frame on open AP");
+        assert_host_mdns_80211_frame(&ieee, chip_mac, AP_BSSID, expected_payload);
+    }
+
+    pub(crate) async fn then_raw_chip_receives_encrypted_host_mdns_frame(
+        &mut self,
+        chip_id: ChipId,
+        tk: &[u8; 16],
+        expected_payload: &[u8],
+    ) {
+        let (ieee, chip_mac) = self.recv_raw_chip_data_frame(chip_id).await;
+        assert!(ieee.needs_decryption(), "Expected CCMP-protected frame on WPA2 AP");
+        assert_eq!(ieee.get_bssid(), Some(MacAddress::new(AP_BSSID)));
+        assert_eq!(ieee.get_destination(), MacAddress::new(chip_mac));
+
+        let decrypted =
+            decrypt_ccmp_frame(&ieee, tk).expect("Failed to decrypt WPA2 host mDNS frame");
+        let decrypted_ieee =
+            Ieee80211::decode(&decrypted).expect("Failed to decode decrypted 802.11 frame");
+        assert_host_mdns_80211_frame(&decrypted_ieee, chip_mac, AP_BSSID, expected_payload);
+    }
+
+    pub(crate) async fn then_host_mdns_stats_clean(&self) {
+        let stats = self.wifi_client.get_global_stats_proto().await.unwrap();
+        assert_eq!(stats.other_errors(), 0);
+        assert_eq!(stats.mdns_count(), 0);
+    }
+
+    pub(crate) async fn then_chip_receives_tx_info_ack(&mut self, chip_idx: usize) {
+        let acked = recv_tx_info_acked(&mut self.chips[chip_idx], "TxInfoFrame ACK").await;
+        assert!(acked, "Expected TxInfoFrame ACK flag");
+    }
+
+    pub(crate) async fn then_chip_receives_tx_info_nack(&mut self, chip_idx: usize) {
+        let acked = recv_tx_info_acked(&mut self.chips[chip_idx], "TxInfoFrame NACK").await;
+        assert!(
+            !acked,
+            "Expected TxInfoFrame NACK (HWSIM_TX_STAT_ACK cleared), but frame was ACKed"
+        );
+    }
+
+    pub(crate) async fn then_chip_receives_beacon(&mut self, chip_idx: usize) {
+        let hwsim_msg = recv_next_hwsim_msg(&mut self.chips[chip_idx], "beacon frame").await;
+        assert_eq!(
+            hwsim_msg.hwsim_hdr.hwsim_cmd,
+            HwsimCmd::Frame,
+            "Expected Frame command for beacon"
+        );
+        let hwsim_frame = HwsimFrame::parse(&hwsim_msg).expect("Failed to parse HwsimFrame");
+        assert!(hwsim_frame.ieee80211.is_mgmt(), "Expected management frame for beacon");
+        assert_eq!(
+            hwsim_frame.ieee80211.stype(),
+            management_subtype::BEACON,
+            "Expected BEACON subtype"
+        );
+    }
+
+    async fn recv_ftm_measurement_frame(
+        &mut self,
+        chip_idx: usize,
+        context: &str,
+        expected_responder_mac: Option<[u8; 6]>,
+    ) -> FineTimingMeasurement {
+        let station_mac = self.chips[chip_idx].mac;
+        let chip = &mut self.chips[chip_idx];
+
+        let hwsim_msg = recv_next_hwsim_msg(chip, context).await;
+        assert_eq!(
+            hwsim_msg.hwsim_hdr.hwsim_cmd,
+            HwsimCmd::Frame,
+            "Expected Frame command for {context}"
+        );
+        let hwsim_frame = HwsimFrame::parse(&hwsim_msg).expect("Failed to parse HwsimFrame");
+        let (mac, ftm) = decode_ftm_response(&hwsim_frame.data, context);
+        assert_eq!(mac.addr1.bytes, station_mac, "{context} Destination should be station");
+        if let Some(resp_mac) = expected_responder_mac {
+            assert_eq!(mac.addr2.bytes, resp_mac, "{context} Source should be responder");
+        }
+        ftm
+    }
+
+    pub(crate) async fn then_chip_receives_ftm_responses_from_peer(
+        &mut self,
+        chip_idx: usize,
+        responder_idx: usize,
+        expected_rtt_ps: u64,
+        tolerance_ps: u64,
+    ) {
+        let responder_mac = self.chips[responder_idx].mac;
+        self.then_chip_receives_ftm_responses_with_responder(
+            chip_idx,
+            expected_rtt_ps,
+            tolerance_ps,
+            Some(responder_mac),
+        )
+        .await;
+    }
+
+    async fn then_chip_receives_ftm_responses_with_responder(
+        &mut self,
+        chip_idx: usize,
+        expected_rtt_ps: u64,
+        tolerance_ps: u64,
+        expected_responder_mac: Option<[u8; 6]>,
+    ) {
+        let ftm1 =
+            self.recv_ftm_measurement_frame(chip_idx, "FTM frame 1", expected_responder_mac).await;
+        assert_eq!(ftm1.dialog_token, 1, "Expected initial FTM dialog_token = 1");
+        assert_eq!(ftm1.follow_up_dialog_token, 0, "Expected initial FTM follow_up = 0");
+        assert_eq!(ftm1.tod, [0u8; 6], "Initial FTM frame should have zero TOD");
+        assert_eq!(ftm1.toa, [0u8; 6], "Initial FTM frame should have zero TOA");
+
+        let ftm2 =
+            self.recv_ftm_measurement_frame(chip_idx, "FTM frame 2", expected_responder_mac).await;
+        assert_eq!(ftm2.dialog_token, 0, "Expected measurement FTM dialog_token = 0");
+        assert_eq!(ftm2.follow_up_dialog_token, 1, "Expected measurement FTM follow_up = 1");
+
+        let t1 = decode_timestamp_48bit(&ftm2.tod);
+        assert!(t1 > 0, "Expected non-zero FTM t1 timestamp, got {t1}");
+        let t4 = decode_timestamp_48bit(&ftm2.toa);
+        let elapsed_ps =
+            t4.checked_sub(t1).unwrap_or_else(|| panic!("FTM t4 ({t4} ps) preceded t1 ({t1} ps)"));
+        let rtt = elapsed_ps.checked_sub(SIFS_DURATION_PICOSECONDS).unwrap_or_else(|| {
+            panic!("FTM elapsed {elapsed_ps} ps smaller than SIFS {SIFS_DURATION_PICOSECONDS} ps")
+        });
+        let diff = rtt.abs_diff(expected_rtt_ps);
+        assert!(
+            diff <= tolerance_ps,
+            "RTT {rtt} ps too far from expected {expected_rtt_ps} ps (diff: {diff} ps)"
+        );
+    }
+}
+
+fn decrypt_ccmp_frame(ieee: &Ieee80211, tk: &[u8; 16]) -> Option<Vec<u8>> {
+    let store = ap_actor::SharedKeyStore::new();
+    store.add_session(ieee.get_source(), tk.to_vec());
+    store.try_decrypt(ieee)
+}
+
+fn assert_host_mdns_80211_frame(
+    ieee: &Ieee80211,
+    expected_dst: [u8; 6],
+    expected_bssid: [u8; 6],
+    expected_payload: &[u8],
+) {
+    assert_eq!(ieee.get_fc() & FC_PROTOCOL_VERSION_MASK, 0, "Expected 802.11 protocol version 0");
+    assert!(ieee.is_from_ds(), "Expected FromDS=1 on host-forwarded mDNS frame");
+    assert!(ieee.is_qos_data(), "Expected QoS Data frame, got fc={:#06x}", ieee.get_fc());
+    assert_eq!(ieee.get_bssid(), Some(MacAddress::new(expected_bssid)));
+    assert_eq!(ieee.get_destination(), MacAddress::new(expected_dst));
+    assert_eq!(ieee.get_source(), MacAddress::new(MDNS_SRC_MAC));
+
+    let eth = ieee.to_ieee8023().expect("Expected LLC/SNAP-encapsulated Ethernet payload");
+    let (_eth_hdr, ip_bytes) = EthernetFrame::parse(&eth).expect("Valid Ethernet header");
+    let (ipv4, udp_bytes) = Ipv4Header::parse(ip_bytes).expect("Valid IPv4 header");
+    assert_eq!(ipv4.source_addr, SLIRP_GATEWAY_IPV4);
+    assert_eq!(ipv4.dest_addr, MDNS_IPV4_ADDR);
+    let (udp, udp_payload) = UdpHeader::parse(udp_bytes).expect("Valid UDP header");
+    assert_eq!(udp.source_port.get(), MDNS_PORT);
+    assert_eq!(udp.dest_port.get(), MDNS_PORT);
+    assert_eq!(udp_payload, expected_payload);
 }
 
 pub(crate) const MDNS_MULTICAST_MAC: [u8; 6] = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+const MDNS_SRC_MAC: [u8; 6] = [0x02, 0x15, 0xB2, 0x00, 0x00, 0x01];
+const MDNS_IPV4_ADDR: [u8; 4] = [224, 0, 0, 251];
+const SLIRP_GATEWAY_IPV4: [u8; 4] = [10, 0, 2, 2];
+const MDNS_PORT: u16 = 5353;
+const FC_PROTOCOL_VERSION_MASK: u16 = 0x0003;
 const DHCP_CLIENT_PORT: u16 = 68;
 const DHCP_OP_BOOTREQUEST: u8 = 1;
 const DHCP_HTYPE_ETHERNET: u8 = 1;

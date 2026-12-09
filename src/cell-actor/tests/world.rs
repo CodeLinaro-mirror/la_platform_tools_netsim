@@ -47,9 +47,11 @@ pub(crate) const CREG_DETACH_URC: &str = "+CREG: 0\r\n";
 /// Prefix of the attach URCs sent to the guest on network attach with `AT+CREG=1`.
 pub(crate) const ATTACH_URC_PREFIX: &str = "+CREG: 1\r\n+CSQ:";
 
+type TestSink = (PacketSink, Option<fmpsc::Receiver<Bytes>>);
+
 struct GuestChannel {
     stream_tx: fmpsc::Sender<Bytes>,
-    sink_rx: fmpsc::Receiver<Bytes>,
+    sink_rx: Option<fmpsc::Receiver<Bytes>>,
 }
 
 pub(crate) struct World {
@@ -59,10 +61,11 @@ pub(crate) struct World {
     pending_device_reply: Option<Response<DeviceActionResult, DeviceError>>,
     pending_delete: Option<JoinHandle<Result<(), ClientError>>>,
     guests: HashMap<ChipId, GuestChannel>,
-    event_tx: mpsc::UnboundedSender<modem_rs::HostEvent>,
+    event_tx: mpsc::UnboundedSender<hayes::HostEvent>,
     server_handle: JoinHandle<()>,
     slirp_handle: JoinHandle<()>,
     last_error: Option<ClientError>,
+    last_create_stream_closed: Option<bool>,
     last_reset_chip: Option<Chip>,
 }
 
@@ -86,8 +89,8 @@ impl World {
         let slirp_actor = slirp_actor::SlirpActor::new(Default::default(), None, None).await;
         let slirp_handle = tokio::spawn(slirp_runner.run(slirp_actor));
 
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<modem_rs::HostEvent>();
-        let controller = Box::new(modem_rs::ModemNetworkSimulator::new(event_tx.clone()));
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<hayes::HostEvent>();
+        let controller = Box::new(hayes::ModemNetworkSimulator::new(event_tx.clone()));
         let (actor, client) = cell_actor::new();
         let service = cell_actor::CellActor {
             device_client,
@@ -109,6 +112,7 @@ impl World {
             server_handle,
             slirp_handle,
             last_error: None,
+            last_create_stream_closed: None,
             last_reset_chip: None,
         }
     }
@@ -128,7 +132,8 @@ impl World {
 
     async fn recv_guest_packet(&mut self, id: u32) -> Bytes {
         let guest = self.guests.get_mut(&ChipId(id)).expect("guest not found");
-        timeout(RECV_TIMEOUT, guest.sink_rx.next())
+        let sink_rx = guest.sink_rx.as_mut().expect("guest has no mock sink receiver");
+        timeout(RECV_TIMEOUT, sink_rx.next())
             .await
             .expect("timeout waiting for guest packet")
             .expect("guest sink channel closed")
@@ -151,17 +156,79 @@ impl World {
         self.given_cell_chip_with_quirks(id, Quirks::default(), configs).await;
     }
 
+    async fn try_create_chip(
+        &mut self,
+        id: u32,
+        with_stream: bool,
+        sink: Option<TestSink>,
+        quirks: Quirks,
+        configs: Vec<CellNetworkConfig>,
+        phone_number: Option<&str>,
+    ) -> Result<(), ClientError> {
+        self.last_create_stream_closed = None;
+        let chip_id = ChipId(id);
+        let (stream_tx, stream_rx) = fmpsc::channel::<Bytes>(64);
+        let stream: PacketStream = Box::new(stream_rx);
+        let (packet_sink, sink_rx) = match sink {
+            Some((packet_sink, sink_rx)) => (Some(packet_sink), sink_rx),
+            None => (None, None),
+        };
+        let mut params =
+            create_params(chip_id, with_stream.then_some(stream), packet_sink, quirks, configs);
+        if let Some(ChipVariant::Cell(ref mut cell)) = params.chip.variant {
+            cell.phone_number = phone_number.map(ToString::to_string);
+        }
+        match self.client.create(chip_id, params).await {
+            Ok(()) => {
+                self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx });
+                Ok(())
+            }
+            Err(e) => {
+                self.last_create_stream_closed = Some(stream_tx.is_closed());
+                Err(e)
+            }
+        }
+    }
+
     pub(crate) async fn given_cell_chip_with_quirks(
         &mut self,
         id: u32,
         quirks: Quirks,
         configs: Vec<CellNetworkConfig>,
     ) {
-        let chip_id = ChipId(id);
-        let (stream, sink, stream_tx, sink_rx) = create_dummy_stream_sink();
-        let params = create_params(chip_id, Some(stream), Some(sink), quirks, configs);
-        self.client.create(chip_id, params).await.expect("given_cell_chip create");
-        self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx });
+        self.try_create_chip(id, true, Some(create_dummy_sink()), quirks, configs, None)
+            .await
+            .expect("given_cell_chip create");
+    }
+
+    pub(crate) async fn given_cell_chip_with_phone_number(
+        &mut self,
+        id: u32,
+        phone_number: Option<&str>,
+    ) {
+        self.try_create_chip(
+            id,
+            true,
+            Some(create_dummy_sink()),
+            Quirks::default(),
+            Vec::new(),
+            phone_number,
+        )
+        .await
+        .expect("given_cell_chip_with_phone_number create");
+    }
+
+    pub(crate) async fn given_cell_chip_with_broken_sink(&mut self, id: u32) {
+        self.try_create_chip(
+            id,
+            true,
+            Some((netsim_testing::mock_broken_sink(), None)),
+            Quirks::default(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("given_cell_chip_with_broken_sink create");
     }
 
     pub(crate) async fn given_cell_chip_with_enabled_and_radio_state(
@@ -182,7 +249,7 @@ impl World {
             .create(chip_id, params)
             .await
             .expect("given_cell_chip_with_enabled_and_radio_state create");
-        self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx });
+        self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx: Some(sink_rx) });
     }
 
     pub(crate) async fn given_disabled_cell_chip(&mut self, id: u32) {
@@ -192,7 +259,7 @@ impl World {
             create_params(chip_id, Some(stream), Some(sink), Quirks::default(), Vec::new());
         params.chip.enabled = false;
         self.client.create(chip_id, params).await.expect("given_disabled_cell_chip create");
-        self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx });
+        self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx: Some(sink_rx) });
     }
 
     pub(crate) async fn given_guest_cme_errors_numeric(&mut self, id: u32) {
@@ -247,7 +314,7 @@ impl World {
     }
 
     pub(crate) fn when_host_emits_sink_error(&self, id: u32) {
-        self.event_tx.send(modem_rs::HostEvent::SinkError(id)).expect("send HostEvent::SinkError");
+        self.event_tx.send(hayes::HostEvent::SinkError(id)).expect("send HostEvent::SinkError");
     }
 
     pub(crate) async fn when_set_signal_strength(&self, id: u32, rssi: u32, ber: u32) {
@@ -350,6 +417,15 @@ impl World {
         self.perform_cell_action(id, CellAction::SetSimStatus { present }).await;
     }
 
+    pub(crate) async fn when_set_phone_number(&self, id: u32, number: &str) {
+        self.perform_cell_action(id, CellAction::SetPhoneNumber { number: number.to_string() })
+            .await;
+    }
+
+    pub(crate) async fn when_guest_dials(&mut self, id: u32, number: &str) {
+        self.when_guest_sends(id, &format!("ATD{number};\r\n")).await;
+    }
+
     pub(crate) async fn when_set_chip_enabled(&self, id: u32, enabled: bool) {
         let update = ChipUpdate { enabled: Some(enabled), ..Default::default() };
         self.client.update(ChipId(id), update).await.expect("update chip enabled");
@@ -432,16 +508,36 @@ impl World {
         with_stream: bool,
         with_sink: bool,
     ) {
-        let chip_id = ChipId(id);
-        let (stream, sink, _, _) = create_dummy_stream_sink();
-        let params = create_params(
-            chip_id,
-            with_stream.then_some(stream),
-            with_sink.then_some(sink),
-            Quirks::default(),
-            Vec::new(),
-        );
-        self.last_error = self.client.create(chip_id, params).await.err();
+        self.last_error = self
+            .try_create_chip(
+                id,
+                with_stream,
+                with_sink.then(create_dummy_sink),
+                Quirks::default(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .err();
+    }
+
+    pub(crate) async fn when_try_create_chip_with_phone_number(
+        &mut self,
+        id: u32,
+        quirks: Quirks,
+        phone_number: &str,
+    ) {
+        self.last_error = self
+            .try_create_chip(
+                id,
+                true,
+                Some(create_dummy_sink()),
+                quirks,
+                Vec::new(),
+                Some(phone_number),
+            )
+            .await
+            .err();
     }
 
     pub(crate) async fn when_try_action_on_chip(&mut self, id: u32, action: CellAction) {
@@ -473,6 +569,28 @@ impl World {
             Some(NetsimChipError::InvalidArguments(_)) => {}
             other => panic!("expected InvalidArguments, got {other:?}"),
         }
+    }
+
+    pub(crate) fn then_last_error_is_invalid_config(&self) {
+        let err = self.last_error.as_ref().expect("expected error, got Ok");
+        let Some(modem_err) =
+            std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |e| e.source())
+                .find_map(|e| e.downcast_ref::<hayes::ModemError>())
+        else {
+            panic!("could not find hayes::ModemError in error chain: {err:?}");
+        };
+        assert!(
+            matches!(modem_err, hayes::ModemError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+    }
+
+    pub(crate) fn then_failed_create_closed_guest_stream(&self) {
+        assert_eq!(
+            self.last_create_stream_closed,
+            Some(true),
+            "stream_tx should be closed after failed create"
+        );
     }
 
     pub(crate) async fn then_device_notified_chip_removed(&mut self, expected_id: u32) {
@@ -646,13 +764,14 @@ impl World {
             .strip_prefix(&cbm_prefix)
             .and_then(|rest| rest.strip_suffix("\r\n"))
             .expect("valid +CBM framing");
-        let parsed = modem_rs::CbsPdu::parse(hex_pdu).expect("parse CBS hex PDU");
+        let parsed = hayes::CbsPdu::parse(hex_pdu).expect("parse CBS hex PDU");
         assert_eq!(parsed.decode_content().expect("decode CBS content"), text);
     }
 
     pub(crate) async fn then_guest_receives_no_packet(&mut self, id: u32) {
         let guest = self.guests.get_mut(&ChipId(id)).expect("guest not found");
-        match timeout(NO_PACKET_TIMEOUT, guest.sink_rx.next()).await {
+        let sink_rx = guest.sink_rx.as_mut().expect("guest has no mock sink receiver");
+        match timeout(NO_PACKET_TIMEOUT, sink_rx.next()).await {
             Err(_) => {}
             Ok(Some(packet)) => {
                 panic!(
@@ -759,15 +878,18 @@ fn extract_cell(chip: Chip) -> Cell {
     }
 }
 
+fn create_dummy_sink() -> TestSink {
+    let (sink_tx, sink_rx) = fmpsc::channel::<Bytes>(64);
+    let sink: PacketSink = Pin::from(Box::new(sink_tx.sink_map_err(IoError::other)));
+    (sink, Some(sink_rx))
+}
+
 fn create_dummy_stream_sink()
 -> (PacketStream, PacketSink, fmpsc::Sender<Bytes>, fmpsc::Receiver<Bytes>) {
     let (stream_tx, stream_rx) = fmpsc::channel::<Bytes>(64);
-    let (sink_tx, sink_rx) = fmpsc::channel::<Bytes>(64);
+    let (sink, sink_rx) = create_dummy_sink();
 
-    let stream: PacketStream = Box::new(stream_rx);
-    let sink: PacketSink = Pin::from(Box::new(sink_tx.sink_map_err(IoError::other)));
-
-    (stream, sink, stream_tx, sink_rx)
+    (Box::new(stream_rx), sink, stream_tx, sink_rx.expect("dummy sink receiver"))
 }
 
 fn create_params(

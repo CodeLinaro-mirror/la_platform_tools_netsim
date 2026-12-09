@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -31,15 +31,20 @@ use netsim_model::{
 };
 use netsim_proto::protobuf::Message;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, instrument::WithSubscriber, warn};
 
 use crate::{
     device_actor::DeviceActor,
+    err,
     error::DeviceError,
     utils::{StreamStats, create_capture_and_wrap_streams, to_proto_stats},
 };
 
 const CHIP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn is_chip_not_found(error: &netsim_model::ClientError) -> bool {
+    matches!(error.as_chip_error(), Some(netsim_model::ChipError::ChipNotFound(_)))
+}
 
 /// Validates the 6-octet `XX:XX:XX:XX:XX:XX` format expected by
 /// `rootcanal::Address::from_str` without coupling the radio-agnostic
@@ -73,15 +78,26 @@ fn is_ble_address_in_use(
             }))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct InitialChipMetadata {
+    manufacturer: String,
+    product_name: String,
+    links: Vec<(ChipId, i8)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct InternalDevice {
     device: device_api::Device,
     create_params: Option<DeviceCreate>,
     guid: Option<String>,
     #[serde(skip)]
+    stream_backed_chips: HashSet<ChipId>,
+    #[serde(skip)]
     chip_stats: HashMap<ChipId, Arc<StreamStats>>,
     #[serde(skip)]
     last_known_stats: HashMap<ChipId, Vec<netsim_model::NetsimRadioStats>>,
+    #[serde(skip)]
+    initial_chips: HashMap<ChipId, InitialChipMetadata>,
 }
 
 impl InternalDevice {
@@ -98,8 +114,10 @@ impl InternalDevice {
             },
             create_params: Some(params),
             guid: None,
+            stream_backed_chips: HashSet::new(),
             chip_stats: HashMap::new(),
             last_known_stats: HashMap::new(),
+            initial_chips: HashMap::new(),
         })
     }
 }
@@ -176,29 +194,43 @@ impl DeviceActor {
         let path = self.stats.stats_path.clone();
 
         let previous_task = self.stats_write_task.take();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let task_dispatch = dispatch.clone();
 
         // Spawn a background async task to prevent the actor from blocking on disk I/O.
         // It awaits the previous write task to ensure sequential writes without race
         // conditions.
-        let task = tokio::spawn(async move {
-            if let Some(t) = previous_task
-                && let Err(error) = t.await
-            {
-                warn!(%error, "DeviceActor: Previous stats write failed");
-            }
-
-            // Spawn blocking write for disk I/O
-            let res = tokio::task::spawn_blocking(move || {
-                if let Err(error) = crate::stats::write_combined_stats(combined_stats, path) {
-                    error!(%error, "Failed to write stats");
+        let task = tokio::spawn(
+            async move {
+                if let Some(t) = previous_task
+                    && let Err(error) = t.await
+                {
+                    warn!(
+                        code = err::Code::StatsPreviousWriteFailed as u32,
+                        %error,
+                        "DeviceActor: Previous stats write failed"
+                    );
                 }
-            })
-            .await;
 
-            if let Err(error) = res {
-                error!(%error, "DeviceActor: Stats write task panicked");
+                // Spawn blocking write for disk I/O
+                let res = tokio::task::spawn_blocking(move || {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        // Failures are logged with error codes inside Stats::write_to_disk.
+                        let _ = crate::stats::write_combined_stats(combined_stats, path);
+                    });
+                })
+                .await;
+
+                if let Err(error) = res {
+                    error!(
+                        code = err::Code::TaskPanicked as u32,
+                        %error,
+                        "DeviceActor: Stats write task panicked"
+                    );
+                }
             }
-        });
+            .with_subscriber(task_dispatch),
+        );
 
         self.stats_write_task = Some(task);
     }
@@ -213,7 +245,7 @@ impl DeviceActor {
                 tokio::time::timeout(CHIP_READ_TIMEOUT, client.read_statistics())
                     .await
                     .ok()
-                    .and_then(|res| res.ok())
+                    .and_then(Result::ok)
             });
         }
 
@@ -237,7 +269,7 @@ impl DeviceActor {
                     let res = tokio::time::timeout(CHIP_READ_TIMEOUT, client.read(id))
                         .await
                         .ok()
-                        .and_then(|res| res.ok());
+                        .and_then(Result::ok);
                     (id, res)
                 });
             }
@@ -268,12 +300,11 @@ impl DeviceActor {
                     && let Some(fresh_chip) = chip_state_map.get(&ChipId(chip.id))
                 {
                     chip.enabled = fresh_chip.enabled;
-                    chip.variant = fresh_chip.variant.clone();
+                    chip.variant.clone_from(&fresh_chip.variant);
                 }
 
                 let stream_stats = device_entry.chip_stats.get(&ChipId(chip.id));
-                let duration_secs =
-                    stream_stats.map(|s| s.start_time.elapsed().as_secs()).unwrap_or(0);
+                let duration_secs = stream_stats.map_or(0, |s| s.start_time.elapsed().as_secs());
 
                 if let Some(client_stats) =
                     chip_stats_map.get(&ChipId(chip.id)).filter(|v| !v.is_empty())
@@ -381,13 +412,25 @@ impl DeviceActor {
                 |error| debug!(%error, "DeviceActor: Timeout getting {:?} global stats", kind),
             )
             .ok()?
-            .inspect_err(
-                |error| warn!(%error, "DeviceActor: Failed to get global stats for {:?}", kind),
-            )
+            .inspect_err(|error| {
+                warn!(
+                    code = err::Code::GlobalRadioStatsQueryFailed as u32,
+                    %error,
+                    "DeviceActor: Failed to get global stats for {:?}",
+                    kind
+                );
+            })
             .ok()??;
 
         T::parse_from_bytes(&stats_bytes)
-            .inspect_err(|error| error!(%error, "DeviceActor: Failed to parse {:?}Stats", kind))
+            .inspect_err(|error| {
+                error!(
+                    code = err::Code::RadioStatsParseFailed as u32,
+                    %error,
+                    "DeviceActor: Failed to parse {:?}Stats",
+                    kind
+                );
+            })
             .ok()
     }
 
@@ -400,14 +443,22 @@ impl DeviceActor {
                 match netsim_proto::stats::NfcServiceStats::parse_from_bytes(&stats_bytes) {
                     Ok(stats) => Some(stats),
                     Err(error) => {
-                        error!(%error, "DeviceActor: Failed to parse NfcServiceStats");
+                        error!(
+                            code = err::Code::NfcServiceStatsParseFailed as u32,
+                            %error,
+                            "DeviceActor: Failed to parse NfcServiceStats"
+                        );
                         None
                     }
                 }
             }
             Ok(Ok(None)) => None,
             Ok(Err(error)) => {
-                warn!(%error, "DeviceActor: Failed to get NFC service stats");
+                warn!(
+                    code = err::Code::NfcServiceStatsQueryFailed as u32,
+                    %error,
+                    "DeviceActor: Failed to get NFC service stats"
+                );
                 None
             }
             Err(_) => {
@@ -430,7 +481,7 @@ impl DeviceActor {
             tokio::time::timeout(CHIP_READ_TIMEOUT, client.read(ChipId(chip.id)))
                 .await
                 .ok()
-                .and_then(|res| res.ok())
+                .and_then(Result::ok)
         } else {
             None
         };
@@ -479,10 +530,19 @@ impl DeviceActor {
             if let Some(chip_client) = self.chip_clients.get(&chip.kind)
                 && let Err(error) = chip_client.delete(chip_id).await
             {
-                warn!(%error, "Failed to delete chip {chip_id} of device {id}; continuing");
+                if is_chip_not_found(&error) {
+                    debug!(%error, "Chip {chip_id} of device {id} already removed; continuing");
+                } else {
+                    warn!(
+                        code = err::Code::ChipDeleteFailed as u32,
+                        %error,
+                        "Failed to delete chip {chip_id} of device {id}; continuing"
+                    );
+                }
             }
             if let Err(error) = self.link_client.notify_chip_removed(chip_id).await {
                 warn!(
+                    code = err::Code::LinkNotifyOnDeviceDeleteFailed as u32,
                     %error,
                     "Failed to notify link actor about chip {chip_id} removal; continuing"
                 );
@@ -501,43 +561,52 @@ impl DeviceActor {
         Ok(())
     }
 
-    async fn perform_chip_removal(
-        &mut self,
-        device_id: DeviceId,
-        chip_id: ChipId,
-        ctx: &mut DynContext<Self>,
-    ) -> Result<(), DeviceError> {
-        // Find and remove the chip + stats for archiving
-        let (chip_to_archive, should_delete) = {
-            let entity = self
-                .devices
-                .get_mut(&device_id)
-                .ok_or_else(|| DeviceError::DeviceNotFound(device_id.to_string()))?;
-            let archived =
-                if let Some(pos) = entity.device.chips.iter().position(|c| c.id == chip_id.0) {
-                    let chip = entity.device.chips.remove(pos);
-                    let stream_stats = entity.chip_stats.remove(&chip_id);
-                    let cached_stats = entity.last_known_stats.remove(&chip_id);
-                    Some((chip, stream_stats, cached_stats))
-                } else {
-                    None
-                };
-            (archived, entity.device.chips.is_empty())
+    async fn remove_and_archive_chip(&mut self, device_id: DeviceId, chip_id: ChipId) -> bool {
+        let (chip, stream_stats, cached_stats) = {
+            let Some(entity) = self.devices.get_mut(&device_id) else {
+                return false;
+            };
+            let Some(pos) = entity.device.chips.iter().position(|c| c.id == chip_id.0) else {
+                return false;
+            };
+            let chip = entity.device.chips.remove(pos);
+            entity.stream_backed_chips.remove(&chip_id);
+            let stream_stats = entity.chip_stats.remove(&chip_id);
+            let cached_stats = entity.last_known_stats.remove(&chip_id);
+            entity.initial_chips.remove(&chip_id);
+            (chip, stream_stats, cached_stats)
         };
 
-        if let Some((chip, stream_stats, cached_stats)) = chip_to_archive {
-            info!(
-                "DeviceActor: Removed chip {chip_id} (kind {}) from device {device_id}",
-                chip.kind
+        info!("DeviceActor: Removed chip {chip_id} (kind {}) from device {device_id}", chip.kind);
+        self.archive_chip_stats(device_id, &chip, stream_stats, cached_stats.as_ref()).await;
+        if let Some(chip_client) = self.chip_clients.get(&chip.kind) {
+            let _ = chip_client.delete(chip_id).await;
+        }
+        if let Err(error) = self.link_client.notify_chip_removed(chip_id).await {
+            warn!(
+                code = err::Code::LinkNotifyOnChipRemoveFailed as u32,
+                %error,
+                "DeviceActor: Failed to notify LinkActor of chip remove"
             );
-            self.archive_chip_stats(device_id, &chip, stream_stats, cached_stats.as_ref()).await;
-            if let Some(chip_client) = self.chip_clients.get(&chip.kind) {
-                let _ = chip_client.delete(chip_id).await;
-            }
-            if let Err(error) = self.link_client.notify_chip_removed(chip_id).await {
-                warn!(%error, "DeviceActor: Failed to notify LinkActor of chip remove");
-            }
-        } else if !should_delete {
+        }
+        true
+    }
+
+    async fn finish_chip_removal(
+        &mut self,
+        device_id: DeviceId,
+        removed: bool,
+        ctx: &mut DynContext<Self>,
+    ) -> Result<(), DeviceError> {
+        let should_delete = self
+            .devices
+            .get(&device_id)
+            .ok_or_else(|| DeviceError::DeviceNotFound(device_id.to_string()))?
+            .device
+            .chips
+            .is_empty();
+
+        if !removed && !should_delete {
             return Ok(());
         }
 
@@ -552,6 +621,19 @@ impl DeviceActor {
         }
 
         Ok(())
+    }
+
+    async fn perform_chip_removal(
+        &mut self,
+        device_id: DeviceId,
+        chip_id: ChipId,
+        ctx: &mut DynContext<Self>,
+    ) -> Result<(), DeviceError> {
+        if !self.devices.contains_key(&device_id) {
+            return Err(DeviceError::DeviceNotFound(device_id.to_string()));
+        }
+        let removed = self.remove_and_archive_chip(device_id, chip_id).await;
+        self.finish_chip_removal(device_id, removed, ctx).await
     }
 
     async fn archive_chip_stats(
@@ -609,7 +691,7 @@ impl DeviceActor {
                     &stream_stats,
                 ));
             } else {
-                warn!(
+                debug!(
                     "DeviceActor: Dropping ambiguous stats for chip {} kind {:?}",
                     chip.id, chip.kind
                 );
@@ -636,7 +718,7 @@ impl DeviceActor {
         next_chip_id: &Arc<AtomicU32>,
         chip_clients: &HashMap<ChipKind, Box<dyn ChipClient>>,
         link_client: &dyn LinkClient,
-        capture_client: &Option<Arc<dyn CaptureSender>>,
+        capture_client: Option<&Arc<dyn CaptureSender>>,
         existing_bt_addresses: &[String],
         entity: &mut InternalDevice,
         mut chip: netsim_model::Chip,
@@ -690,7 +772,7 @@ impl DeviceActor {
             && let netsim_model::BluetoothMode::Beacon(ref mut beacon_params) = bt.mode
         {
             if entity.device.name.is_empty() {
-                entity.device.name = chip_name.clone();
+                entity.device.name.clone_from(&chip_name);
             }
             let addr = if let Some(existing) =
                 Some(bt.address.as_str()).filter(|s| !s.is_empty()).or_else(|| {
@@ -707,7 +789,7 @@ impl DeviceActor {
                 }
                 generated
             };
-            bt.address = addr.clone();
+            bt.address.clone_from(&addr);
             beacon_params.ble_beacon.address = addr;
             bt.low_energy.state.get_or_insert(true);
             bt.classic.state.get_or_insert(false);
@@ -717,8 +799,7 @@ impl DeviceActor {
                 .device
                 .device_info
                 .as_ref()
-                .map(|info| info.kind.clone())
-                .unwrap_or("Unknown".to_string())
+                .map_or_else(|| "Unknown".to_string(), |info| info.kind.clone())
         } else {
             chip.manufacturer.clone()
         };
@@ -740,8 +821,9 @@ impl DeviceActor {
             );
         }
 
+        let has_packet_stream = packet_stream.is_some();
         let (packet_stream, packet_sink, stream_stats) = create_capture_and_wrap_streams(
-            capture_client.clone(),
+            capture_client.cloned(),
             chip_id,
             chip_kind,
             entity.device.name.clone(),
@@ -749,10 +831,6 @@ impl DeviceActor {
             packet_sink,
         )
         .await;
-
-        if let Some(stats) = stream_stats {
-            entity.chip_stats.insert(chip_id, stats);
-        }
 
         let chip_client = chip_clients.get(&chip_kind).ok_or_else(|| {
             DeviceError::ChipKindNotSupported(format!("No chip client for {chip_kind}"))
@@ -768,10 +846,28 @@ impl DeviceActor {
         let chip_create_params = ChipCreate { packet_stream, packet_sink, chip: chip.clone() };
 
         chip_client.create(chip_id, chip_create_params).await?;
+        if let Some(stats) = stream_stats {
+            entity.chip_stats.insert(chip_id, stats);
+        }
+        if has_packet_stream {
+            entity.stream_backed_chips.insert(chip_id);
+        }
+        entity.initial_chips.insert(
+            chip_id,
+            InitialChipMetadata {
+                manufacturer: chip.manufacturer.clone(),
+                product_name: chip.product_name.clone(),
+                links: chip.links.clone(),
+            },
+        );
         entity.device.chips.push(chip);
 
         if let Err(error) = link_client.notify_chip_added(chip_id, chip_kind).await {
-            warn!(%error, "DeviceActor: Failed to notify LinkActor of chip add");
+            warn!(
+                code = err::Code::LinkNotifyOnChipAddFailed as u32,
+                %error,
+                "DeviceActor: Failed to notify LinkActor of chip add"
+            );
         }
 
         Ok(chip_id)
@@ -797,7 +893,7 @@ impl DeviceActor {
             &self.next_chip_id,
             &self.chip_clients,
             self.link_client.as_ref(),
-            &self.capture_client,
+            self.capture_client.as_ref(),
             &existing_bt_addresses,
             &mut entity,
             chip,
@@ -829,27 +925,66 @@ impl DeviceActor {
     ) -> Result<DeviceActionResult, DeviceError> {
         debug!("DeviceActor: AddChipByGuid {} for device {}", params.chip.kind, params.device_guid);
 
-        if let Some(id) = self.guid_to_id.get(&params.device_guid) {
+        if let Some(&id) = self.guid_to_id.get(&params.device_guid) {
             // Add Chip to Existing Device
-            let id = *id;
+            // Tear down matching stream-backed chips before perform_add_chip's DuplicateChip check;
+            // finish_chip_removal rolls back empty devices if chip creation fails afterward.
+            let mut superseded = false;
+            if params.packet_stream.is_some() && !params.chip.name.is_empty() {
+                let superseded_ids: Vec<ChipId> = {
+                    let entity = self
+                        .devices
+                        .get(&id)
+                        .ok_or_else(|| DeviceError::DeviceNotFound(id.to_string()))?;
+                    entity
+                        .device
+                        .chips
+                        .iter()
+                        .filter(|c| {
+                            entity.stream_backed_chips.contains(&ChipId(c.id))
+                                && c.kind == params.chip.kind
+                                && c.name == params.chip.name
+                        })
+                        .map(|c| ChipId(c.id))
+                        .collect()
+                };
+                for old_id in superseded_ids {
+                    superseded |= self.remove_and_archive_chip(id, old_id).await;
+                }
+            }
+
             let existing_bt_addresses = self.collect_bluetooth_addresses();
             let entity = self
                 .devices
                 .get_mut(&id)
                 .ok_or_else(|| DeviceError::DeviceNotFound(id.to_string()))?;
 
-            let chip_id = Self::perform_add_chip(
+            let chip_id = match Self::perform_add_chip(
                 &self.next_chip_id,
                 &self.chip_clients,
                 self.link_client.as_ref(),
-                &self.capture_client,
+                self.capture_client.as_ref(),
                 &existing_bt_addresses,
                 entity,
                 params.chip,
                 params.packet_stream,
                 params.packet_sink,
             )
-            .await?;
+            .await
+            {
+                Ok(chip_id) => chip_id,
+                Err(err) => {
+                    if superseded
+                        && let Err(cleanup_err) = self.finish_chip_removal(id, true, ctx).await
+                    {
+                        warn!(
+                            ?cleanup_err,
+                            "DeviceActor: Failed cleanup after chip add error on {id}"
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             self.last_modified = std::time::SystemTime::now();
 
             // Trigger immediate save
@@ -924,18 +1059,39 @@ impl DeviceActor {
         self.shutting_down = true;
         let stats_task = self.stats_write_task.take();
         if let Some(client) = self.self_client.clone() {
-            tokio::spawn(async move {
-                if let Some(t) = stats_task
-                    && let Err(error) = t.await
-                {
-                    warn!(%error, "DeviceActor: Stats write failed during shutdown flush");
+            tokio::spawn(
+                async move {
+                    if let Some(t) = stats_task
+                        && let Err(error) = t.await
+                    {
+                        warn!(
+                            code = err::Code::StatsShutdownFlushFailed as u32,
+                            %error,
+                            "DeviceActor: Stats write failed during shutdown flush"
+                        );
+                    }
+                    if let Err(error) = client.shutdown().await {
+                        if err::is_expected_shutdown_actor_error(
+                            &error,
+                            client.has_concurrent_shutdown(),
+                        ) {
+                            debug!(%error, "DeviceActor: Expected actor shutdown during teardown");
+                        } else {
+                            error!(
+                                code = err::Code::ActorShutdownFailed as u32,
+                                %error,
+                                "DeviceActor: Failed to shutdown"
+                            );
+                        }
+                    }
                 }
-                if let Err(error) = client.shutdown().await {
-                    error!(%error, "DeviceActor: Failed to shutdown");
-                }
-            });
+                .with_current_subscriber(),
+            );
         } else {
-            warn!("DeviceActor: No self_client, forcing immediate shutdown");
+            warn!(
+                code = err::Code::ShutdownWithoutSelfClient as u32,
+                "DeviceActor: No self_client, forcing immediate shutdown"
+            );
             ctx.shutdown();
         }
     }
@@ -948,7 +1104,7 @@ impl DeviceActor {
         let (devices_to_delete, devices_to_reset) = if let Some(target_id) = target_id {
             if !self.devices.contains_key(&target_id) {
                 return Err(DeviceError::DeviceNotFound(target_id.to_string()));
-            };
+            }
             (vec![], vec![target_id])
         } else {
             let mut to_delete = vec![];
@@ -968,7 +1124,12 @@ impl DeviceActor {
         for device_id in devices_to_delete {
             info!("DeviceActor: Deleting internal device {}", device_id);
             if let Err(error) = self.perform_device_deletion(device_id, ctx).await {
-                warn!(%error, "DeviceActor: Failed to reset chip device {}", device_id);
+                warn!(
+                    code = err::Code::ChipDeviceResetFailed as u32,
+                    %error,
+                    "DeviceActor: Failed to reset chip device {}",
+                    device_id
+                );
                 device_delete_errors.push((device_id, error));
             }
         }
@@ -990,21 +1151,38 @@ impl DeviceActor {
             device.device.pose.position = original_pos;
             device.device.pose.orientation = original_orient;
 
-            for chip in device.device.chips.iter_mut() {
+            for chip in &mut device.device.chips {
                 chip.pose.position = original_pos;
                 chip.pose.orientation = original_orient;
 
                 if let Some(chip_client) = self.chip_clients.get(&chip.kind) {
                     match chip_client.reset(ChipId(chip.id)).await {
                         Ok(updated_chip) => {
-                            *chip = updated_chip;
+                            if let Some(initial) = device.initial_chips.get(&ChipId(chip.id)) {
+                                chip.manufacturer.clone_from(&initial.manufacturer);
+                                chip.product_name.clone_from(&initial.product_name);
+                                chip.links.clone_from(&initial.links);
+                            }
+                            chip.enabled = updated_chip.enabled;
+                            chip.variant = updated_chip.variant;
                         }
                         Err(error) => {
-                            warn!(
-                                %error,
-                                "DeviceActor: Failed to reset chip {} kind {:?}",
-                                chip.id, chip.kind
-                            );
+                            if is_chip_not_found(&error) {
+                                debug!(
+                                    %error,
+                                    "DeviceActor: Chip {} kind {:?} already removed during reset",
+                                    chip.id,
+                                    chip.kind
+                                );
+                            } else {
+                                warn!(
+                                    code = err::Code::ChipResetFailed as u32,
+                                    %error,
+                                    "DeviceActor: Failed to reset chip {} kind {:?}",
+                                    chip.id,
+                                    chip.kind
+                                );
+                            }
                             chip_reset_errors.push((chip.id, error));
                         }
                     }
@@ -1015,7 +1193,11 @@ impl DeviceActor {
         let link_client_error = if target_id.is_none() {
             info!("DeviceActor: Resetting all links");
             if let Err(error) = self.link_client.reset().await {
-                warn!(%error, "DeviceActor: Failed to reset links");
+                warn!(
+                    code = err::Code::LinkResetFailed as u32,
+                    %error,
+                    "DeviceActor: Failed to reset links"
+                );
                 Some(error)
             } else {
                 None
@@ -1027,14 +1209,14 @@ impl DeviceActor {
         self.save_stats_async().await;
         self.last_modified = std::time::SystemTime::now();
 
-        if !chip_reset_errors.is_empty() {
+        if chip_reset_errors.is_empty() {
+            Ok(())
+        } else {
             Err(DeviceError::ResetErrors {
                 device_delete_errors,
                 chip_reset_errors,
                 link_client_error,
             })
-        } else {
-            Ok(())
         }
     }
 
@@ -1201,10 +1383,10 @@ impl ActorService for DeviceActor {
         params: Self::Create,
         ctx: &mut DynContext<Self>,
     ) -> Result<Self::Id, Self::Error> {
-        let effective_name = if !params.device_config.name.is_empty() {
-            &params.device_config.name
-        } else {
+        let effective_name = if params.device_config.name.is_empty() {
             &params.chip.name
+        } else {
+            &params.device_config.name
         };
         if !effective_name.is_empty()
             && self.devices.values().any(|d| d.device.name == *effective_name)
@@ -1269,7 +1451,10 @@ impl ActorService for DeviceActor {
                     "DeviceActor: Updating chip {} (kind {}) with {:?}",
                     chip.id, chip.kind, chip_update
                 );
-                *chip = chip_client.update(ChipId(chip.id), chip_update).await?;
+                let updated_chip = chip_client.update(ChipId(chip.id), chip_update.clone()).await?;
+                chip_update.apply(chip);
+                chip.enabled = updated_chip.enabled;
+                chip.variant = updated_chip.variant;
             }
         }
 
@@ -1318,8 +1503,7 @@ impl ActorService for DeviceActor {
                     && id != device_id
                 {
                     return Err(DeviceError::NotFound(format!(
-                        "Device ID mismatch: {} vs {}",
-                        id, device_id
+                        "Device ID mismatch: {id} vs {device_id}"
                     )));
                 }
 
@@ -1329,7 +1513,7 @@ impl ActorService for DeviceActor {
 
             DeviceAction::DeleteDevice(id) => {
                 let Some(internal_device) = self.devices.get(&id) else {
-                    return Err(DeviceError::NotFound(format!("Device not found: {}", id)));
+                    return Err(DeviceError::NotFound(format!("Device not found: {id}")));
                 };
                 if internal_device.guid.is_some() {
                     return Err(DeviceError::NotFound("Cannot delete external device".to_string()));
@@ -1370,7 +1554,7 @@ impl ActorService for DeviceActor {
                     &self.next_chip_id,
                     &self.chip_clients,
                     self.link_client.as_ref(),
-                    &self.capture_client,
+                    self.capture_client.as_ref(),
                     &existing_bt_addresses,
                     entity,
                     chip,
@@ -1465,8 +1649,10 @@ mod tests {
             },
             create_params: None,
             guid: None,
+            stream_backed_chips: HashSet::new(),
             chip_stats: HashMap::new(),
             last_known_stats: HashMap::new(),
+            initial_chips: HashMap::new(),
         };
         let mut devices = HashMap::new();
         devices.insert(id, internal_device.clone());
@@ -1525,7 +1711,7 @@ mod tests {
 
         let empty_name_update = vec![ChipUpdate {
             id: None,
-            name: Some("".to_string()),
+            name: Some(String::new()),
             variant: None,
             ..Default::default()
         }];
@@ -1923,7 +2109,7 @@ mod tests {
         assert!(matches!(
             &res,
             Err(DeviceError::NotFound(msg))
-                if msg == &format!("Device ID mismatch: {} vs {}", MISMATCHED_DEVICE_ID, device_id)
+                if msg == &format!("Device ID mismatch: {MISMATCHED_DEVICE_ID} vs {device_id}")
         ));
         assert!(
             actor.devices.get(&device_id).is_some_and(|d| d
@@ -1954,5 +2140,80 @@ mod tests {
             res,
             Err(DeviceError::NotFound(msg)) if msg == "AddChip requires a device ID"
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_trigger_shutdown_records_error_across_spawn() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let mut actor = test_actor();
+        actor.set_self_client(crate::test_utils::closed_client_mock(None));
+        actor.on_startup_timeout(&mut DummyContext);
+        let snap = crate::test_utils::wait_for_error_stats(&table, |s| !s.is_empty()).await;
+        assert_eq!(snap, vec![(err::Code::ActorShutdownFailed as u32, 1)]);
+    }
+
+    fn aborted_task() -> tokio::task::JoinHandle<()> {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        task
+    }
+
+    async fn run_save_stats(path: std::path::PathBuf, abort_prev: bool) {
+        let mut actor = test_actor();
+        actor.stats.stats_path = path;
+        actor.stats_write_task = abort_prev.then(aborted_task);
+        actor.save_stats_async().await;
+        if let Some(task) = actor.stats_write_task.take() {
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_save_stats_async_records_previous_write_failed() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let dir = tempfile::tempdir().expect("create temp dir");
+        run_save_stats(dir.path().join("stats.json"), true).await;
+        assert_eq!(table.snapshot(), vec![(err::Code::StatsPreviousWriteFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_save_stats_async_records_stats_write_failed() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let unwritable = dir.path().join("unwritable_file");
+        std::fs::File::create(&unwritable).unwrap();
+        run_save_stats(unwritable.join("nested").join("stats.json"), false).await;
+        assert_eq!(table.snapshot(), vec![(err::Code::StatsWriteFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_trigger_shutdown_records_flush_and_actor_shutdown_failed() {
+        use err::Code::{ActorShutdownFailed, StatsShutdownFlushFailed};
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let mut actor = test_actor();
+        actor.set_self_client(crate::test_utils::closed_client_mock(None));
+        actor.stats_write_task = Some(aborted_task());
+        actor.on_startup_timeout(&mut DummyContext);
+        let snap = crate::test_utils::wait_for_error_stats(&table, |s| s.len() >= 2).await;
+        assert_eq!(snap, [(ActorShutdownFailed as u32, 1), (StatsShutdownFlushFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_trigger_shutdown_suppresses_actor_closed() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let client = crate::test_utils::closed_client_mock(None);
+        let _ = client.shutdown().await;
+        let mut actor = test_actor();
+        actor.set_self_client(client.clone());
+        actor.on_startup_timeout(&mut DummyContext);
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+            if client.has_concurrent_shutdown() {
+                break;
+            }
+        }
+        assert!(client.has_concurrent_shutdown());
+        tokio::task::yield_now().await;
+        assert!(table.snapshot().is_empty());
     }
 }
