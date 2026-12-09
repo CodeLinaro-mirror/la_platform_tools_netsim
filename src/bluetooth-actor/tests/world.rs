@@ -230,7 +230,7 @@ impl World {
             mode,
         })));
 
-        let params = ChipCreate { packet_stream, packet_sink, chip };
+        let params = ChipCreate { packet_stream, packet_sink, chip, device_name: None };
 
         if let Err(e) = self.client.0.create_with_id(id, params).await {
             panic!("Failed to create chip {}: {:?}", name, e);
@@ -449,7 +449,7 @@ impl World {
             ..Default::default()
         })));
 
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip };
+        let params = ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None };
 
         if let Err(e) = self.client.0.create_with_id(id, params).await {
             panic!("Failed to create default beacon: {:?}", e);
@@ -568,7 +568,10 @@ impl World {
 
         self.client
             .0
-            .create_with_id(id, ChipCreate { packet_stream: None, packet_sink: None, chip })
+            .create_with_id(
+                id,
+                ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None },
+            )
             .await
             .unwrap_or_else(|e| panic!("Failed to create non-scannable beacon '{name}': {e:?}"));
 

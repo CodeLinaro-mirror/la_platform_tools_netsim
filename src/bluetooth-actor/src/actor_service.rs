@@ -490,6 +490,7 @@ mod tests {
             packet_stream: None,
             packet_sink: None,
             chip: bt_chip(id, &format!("bt-{}", id.0), bt),
+            device_name: None,
         };
         let created = actor.handle_create(Some(id), params, ctx).await.expect("create chip");
         assert_eq!(created, id);
@@ -538,7 +539,7 @@ mod tests {
             })),
             ..Default::default()
         })));
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip };
+        let params = ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None };
 
         let created = client.0.create_with_id(id, params).await.expect("create beacon");
         assert_eq!(created, id);
@@ -653,6 +654,7 @@ mod tests {
                 packet_stream: Some(stream),
                 packet_sink: Some(sink),
                 chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
+                device_name: None,
             };
             assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
         }
@@ -676,6 +678,7 @@ mod tests {
                 packet_stream: None,
                 packet_sink: None,
                 chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
+                device_name: None,
             };
             assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
         }
