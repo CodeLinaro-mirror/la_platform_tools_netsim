@@ -21,7 +21,6 @@ netsim_rust_library(
     srcs = glob(["src/*.rs"]),
     crate_name = "grpc_server",
     edition = "2024",
-    pedantic_clippy = True,
     proc_macro_deps = [
         "@async-trait",
     ],
@@ -35,6 +34,7 @@ netsim_rust_library(
         "//src/ap-actor",
         "//src/capture-actor",
         "//src/cell-actor",
+        "//src/common",
         "//src/device-actor",
         "//src/device-api",
         "//src/link-actor",

@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::RangeInclusive;
+
 use actor_framework::DynContext;
 use netsim_model::{ChipId, WifiMode};
 use netsim_packets::{
     ActionHeader, AssociationResponseFixedFields, AuthenticationFixedFields, BeaconFixedFields,
-    BeaconFrameHeader, EAPOL_TYPE_KEY, EAPOL_TYPE_PACKET, EAPOL_TYPE_START, FrameControl,
-    FtmRequest, IeIterator, Ieee80211, LlcSnapHeader, MacHeader3Addr, category, control_field,
-    management_subtype, public_action, sap, tags, write_ie, write_wmm_param_element,
+    BeaconFrameHeader, CountrySubbandTriplet, EAPOL_TYPE_KEY, EAPOL_TYPE_PACKET, EAPOL_TYPE_START,
+    FrameControl, FtmRequest, IeIterator, IeLengthError, Ieee80211, LlcSnapHeader, MacHeader3Addr,
+    category, control_field, management_subtype, public_action, sap, tags, write_country_ie,
+    write_ie, write_ie_fixed, write_wmm_param_element,
 };
 use tracing::{debug, error, info, warn};
 use zerocopy::{FromBytes, IntoBytes, U16};
@@ -32,12 +35,81 @@ use crate::{
 };
 
 const GTK_LEN: usize = 16;
+const FC_MGMT_ASSOC_RESP: u16 = (management_subtype::ASSOCIATION_RESPONSE as u16) << 4;
+const FC_MGMT_REASSOC_RESP: u16 = (management_subtype::REASSOCIATION_RESPONSE as u16) << 4;
 
 /// Responder-assigned dialog token for the first FTM frame (IEEE 802.11-2016 §9.6.8.33; FTM
 /// Request frames in §9.6.8.32 carry no dialog token).
 const FALLBACK_INITIAL_DIALOG_TOKEN: u8 = 1;
 /// FTM Request trigger value indicating session termination (IEEE 802.11-2016 §9.6.8.32).
 const FTM_TRIGGER_STOP: u8 = 0;
+/// 2.4 GHz ISM channel range (IEEE 802.11-2020 Table E-4).
+const CHANNELS_2GHZ: RangeInclusive<u8> = 1..=14;
+/// Valid non-2.4 GHz subband First Channel Number range per IEEE 802.11-2020 §9.4.2.9
+/// (values `>= 201` are reserved for Operating Extension Identifiers).
+const COUNTRY_SUBBAND_5GHZ_CHANNELS: RangeInclusive<u8> = 15..=200;
+/// Default maximum TX power (dBm) advertised in Country IE subband triplets
+/// (preserving the prior 20 dBm AP default).
+const DEFAULT_MAX_TX_POWER_DBM: i8 = 20;
+/// Default 2.4 GHz Country IE subband triplet (channels 1-13;
+/// IEEE 802.11-2020 §9.4.2.9, preserving the prior AP defaults).
+const DEFAULT_2GHZ_COUNTRY_SUBBAND_TRIPLET: CountrySubbandTriplet = CountrySubbandTriplet {
+    first_channel: 1,
+    num_channels: 13,
+    max_tx_power_dbm: DEFAULT_MAX_TX_POWER_DBM,
+};
+
+const fn is_2ghz_channel(channel: u8) -> bool {
+    *CHANNELS_2GHZ.start() <= channel && channel <= *CHANNELS_2GHZ.end()
+}
+
+/// Returns the Country IE subband triplet for `channel`, or `None` when `channel` cannot be
+/// encoded as a subband First Channel Number (`0` or Operating Extension IDs `>= 201`).
+const fn country_subband_triplet_for_channel(channel: u8) -> Option<CountrySubbandTriplet> {
+    if is_2ghz_channel(channel) {
+        Some(DEFAULT_2GHZ_COUNTRY_SUBBAND_TRIPLET)
+    } else if *COUNTRY_SUBBAND_5GHZ_CHANNELS.start() <= channel
+        && channel <= *COUNTRY_SUBBAND_5GHZ_CHANNELS.end()
+    {
+        Some(CountrySubbandTriplet {
+            first_channel: channel,
+            num_channels: 1,
+            max_tx_power_dbm: DEFAULT_MAX_TX_POWER_DBM,
+        })
+    } else {
+        None
+    }
+}
+
+const fn supported_rates_for_channel(channel: u8) -> (&'static [u8; 8], Option<&'static [u8; 4]>) {
+    if is_2ghz_channel(channel) {
+        (&tags::SUPPORTED_RATES_DEFAULT, Some(&tags::EXTENDED_SUPPORTED_RATES_DEFAULT))
+    } else {
+        (&tags::SUPPORTED_RATES_5GHZ_DEFAULT, None)
+    }
+}
+
+/// Formats a 2-character country code (with optional `' '`/`'I'`/`'O'` environment suffix) into the
+/// 3-octet IEEE 802.11-2020 §9.4.2.9 Country String wire header.
+const fn country_string(country_code: &str) -> Option<[u8; 3]> {
+    let (c0, c1, env) = match *country_code.as_bytes() {
+        [c0, c1] => (c0, c1, tags::COUNTRY_ENV_ALL),
+        [c0, c1, env] => (
+            c0,
+            c1,
+            match env.to_ascii_uppercase() {
+                tags::COUNTRY_ENV_INDOOR => tags::COUNTRY_ENV_INDOOR,
+                tags::COUNTRY_ENV_OUTDOOR => tags::COUNTRY_ENV_OUTDOOR,
+                _ => tags::COUNTRY_ENV_ALL,
+            },
+        ),
+        _ => return None,
+    };
+    if !c0.is_ascii_alphanumeric() || !c1.is_ascii_alphanumeric() {
+        return None;
+    }
+    Some([c0.to_ascii_uppercase(), c1.to_ascii_uppercase(), env])
+}
 
 /// Handles 802.11 Management Frames
 #[derive(Clone, Debug)]
@@ -60,7 +132,7 @@ impl Ieee80211Manager {
             FrameControl::new(0x0080), /* Mgmt (00), Beacon (1000) -> 0x0080 (LE: 80 00) */
             netsim_packets::MacAddr { bytes: [0xFF; 6] },
             beacon_interval,
-        );
+        )?;
         Ok(vec![bytes::Bytes::from(frame)])
     }
 
@@ -70,7 +142,7 @@ impl Ieee80211Manager {
         frame_control: FrameControl,
         dest: netsim_packets::MacAddr,
         beacon_interval: u16,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, ApError> {
         let header = BeaconFrameHeader {
             frame_control,
             duration: U16::new(0),
@@ -95,37 +167,34 @@ impl Ieee80211Manager {
         frame.extend_from_slice(fixed.as_bytes());
 
         // IEs
-        self.append_beacon_ies(&mut frame, ap);
+        self.append_beacon_ies(&mut frame, ap).map_err(|e| ApError::Internal(Box::new(e)))?;
 
-        frame
+        Ok(frame)
     }
 
-    fn append_beacon_ies(&self, body: &mut Vec<u8>, ap: &ApState) {
+    fn append_beacon_ies(&self, body: &mut Vec<u8>, ap: &ApState) -> Result<(), IeLengthError> {
         // SSID IE
         if ap.config.hidden_ssid {
-            write_ie(body, tags::SSID, &[]);
+            write_ie_fixed(body, tags::SSID, &[]);
         } else {
-            write_ie(body, tags::SSID, ap.config.ssid.as_bytes());
+            write_ie(body, tags::SSID, ap.config.ssid.as_bytes())?;
         }
 
+        let (supported_rates, ext_supported_rates) = supported_rates_for_channel(ap.config.channel);
+
         // Supported Rates
-        write_ie(body, tags::SUPPORTED_RATES, tags::SUPPORTED_RATES_DEFAULT);
+        write_ie_fixed(body, tags::SUPPORTED_RATES, supported_rates);
 
         // DS Param (Channel)
-        if ap.config.channel <= 14 {
-            write_ie(body, tags::DS_PARAMETER_SET, &[ap.config.channel]);
+        if is_2ghz_channel(ap.config.channel) {
+            write_ie_fixed(body, tags::DS_PARAMETER_SET, &[ap.config.channel]);
         }
 
         // Country IE (Tag 7)
-        if let Some(cc) = &ap.config.country_code
-            && cc.len() >= 2
+        if let Some(country) = ap.config.country_code.as_deref().and_then(country_string)
+            && let Some(triplet) = country_subband_triplet_for_channel(ap.config.channel)
         {
-            let mut country_body = Vec::new();
-            country_body.extend_from_slice(cc.as_bytes());
-            // First Channel Number, Number of Channels, Max Transmit Power Level
-            // Simple default: Start at 1, cover 13 channels, Max Power 20dBm
-            country_body.extend_from_slice(&[1, 13, 20]);
-            write_ie(body, tags::COUNTRY, &country_body);
+            write_country_ie(body, country, triplet);
         }
 
         // TIM IE (Tag 5)
@@ -135,7 +204,12 @@ impl Ieee80211Manager {
         // (implying this beacon is a DTIM) for simplicity in simulation. Bitmap
         // Control = 0 (No Multicast buffered). Partial Virtual Bitmap = 0 (No unicast
         // buffered).
-        write_ie(body, tags::TIM, &[0, ap.config.dtim_period, 0, 0]);
+        write_ie_fixed(body, tags::TIM, &[0, ap.config.dtim_period, 0, 0]);
+
+        // Extended Supported Rates (Tag 50)
+        if let Some(ext_rates) = ext_supported_rates {
+            write_ie_fixed(body, tags::EXTENDED_SUPPORTED_RATES, ext_rates);
+        }
 
         // RSN IE (WPA2)
         let rsn_ie = crate::rsn::build_rsn_ie(&ap.config);
@@ -147,7 +221,7 @@ impl Ieee80211Manager {
         if ap.config.hw_mode == WifiMode::Ax {
             // HE Capabilities (ID 255, ExtID 35)
             // Body: ExtID(35) + Caps(00 00)
-            write_ie(body, tags::EXTENSION, &[tags::HE_CAPABILITIES, 0x00, 0x00]);
+            write_ie_fixed(body, tags::EXTENSION, &[tags::HE_CAPABILITIES, 0x00, 0x00]);
         }
 
         // WMM IE
@@ -168,8 +242,10 @@ impl Ieee80211Manager {
                 &mut ext_cap,
                 netsim_packets::EXTENDED_CAPABILITIES_FTM_RESPONDER_BIT,
             );
-            write_ie(body, tags::EXTENDED_CAPABILITIES, &ext_cap);
+            write_ie(body, tags::EXTENDED_CAPABILITIES, &ext_cap)?;
         }
+
+        Ok(())
     }
 
     /// Handles an incoming Management Frame
@@ -208,13 +284,13 @@ impl Ieee80211Manager {
             management_subtype::AUTHENTICATION => {
                 self.handle_auth(ap, &ieee80211_frame, frame, shared_keys)
             }
-            management_subtype::ASSOCIATION_REQUEST => {
+            management_subtype::ASSOCIATION_REQUEST | management_subtype::REASSOCIATION_REQUEST => {
                 self.handle_assoc(ap, &ieee80211_frame, shared_keys, source_id)
             }
             management_subtype::PROBE_REQUEST => {
                 self.handle_probe_req(ap, &ieee80211_frame, frame, beacon_interval)
             }
-            management_subtype::DEAUTHENTICATION => {
+            management_subtype::DEAUTHENTICATION | management_subtype::DISASSOCIATION => {
                 self.handle_deauth(ap, &ieee80211_frame, shared_keys)
             }
             management_subtype::ACTION => {
@@ -230,6 +306,13 @@ impl Ieee80211Manager {
         frame: &Ieee80211,
         raw_frame: &[u8],
     ) -> Option<Vec<bytes::Bytes>> {
+        if frame.needs_decryption()
+            || frame.is_to_ds()
+            || frame.is_from_ds()
+            || frame.is_multicast()
+        {
+            return None;
+        }
         let src = frame.get_source();
         let (_, body) = MacHeader3Addr::ref_from_prefix(raw_frame).ok()?;
         let (action_hdr, rest) = ActionHeader::ref_from_prefix(body).ok()?;
@@ -241,6 +324,7 @@ impl Ieee80211Manager {
 
         if action_hdr.category != category::PUBLIC
             || action_hdr.action != public_action::FTM_REQUEST
+            || !ap.is_enabled()
             || !ap.config.ftm_responder_enabled
         {
             return None;
@@ -475,10 +559,12 @@ impl Ieee80211Manager {
         ap: &mut ApState,
         dest: netsim_packets::MacAddr,
         status: u16,
+        is_reassoc: bool,
     ) -> Vec<u8> {
         let mut resp = Vec::new();
+        let fc = if is_reassoc { FC_MGMT_REASSOC_RESP } else { FC_MGMT_ASSOC_RESP };
         let header = MacHeader3Addr {
-            frame_control: FrameControl::new(0x0010), // Mgmt, Assoc Resp
+            frame_control: FrameControl::new(fc),
             duration_id: U16::new(0),
             addr1: dest,
             addr2: ap.config.bssid,
@@ -496,7 +582,12 @@ impl Ieee80211Manager {
 
         // Only append IEs on Success (Status 0)
         if status == 0 {
-            write_ie(&mut resp, tags::SUPPORTED_RATES, tags::SUPPORTED_RATES_DEFAULT);
+            let (supported_rates, ext_supported_rates) =
+                supported_rates_for_channel(ap.config.channel);
+            write_ie_fixed(&mut resp, tags::SUPPORTED_RATES, supported_rates);
+            if let Some(ext_rates) = ext_supported_rates {
+                write_ie_fixed(&mut resp, tags::EXTENDED_SUPPORTED_RATES, ext_rates);
+            }
             if ap.config.wmm_enabled
                 || ap.config.hw_mode == WifiMode::N
                 || ap.config.hw_mode == WifiMode::Ax
@@ -515,24 +606,23 @@ impl Ieee80211Manager {
         _source_id: ChipId,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let src = frame.get_source();
-        info!("ApActor: Received Assoc Req from {}", src);
+        let is_reassoc = frame.stype() == management_subtype::REASSOCIATION_REQUEST;
+        let req_kind = if is_reassoc { "Reassoc" } else { "Assoc" };
+        info!("ApActor: Received {req_kind} Req from {src}");
 
         // ACL Check
-        match ap.config.mac_acl_mode {
-            1 if ap.config.mac_acl_list.contains(&src) => {
-                info!("ApActor: ACL Deny Assoc {}", src);
-                let resp = self.build_assoc_resp(ap, src, 1);
-                return Ok(vec![bytes::Bytes::from(resp)]);
-            }
-            2 if !ap.config.mac_acl_list.contains(&src) => {
-                info!("ApActor: ACL Reject Assoc (Not Allowed) {}", src);
-                let resp = self.build_assoc_resp(ap, src, 1);
-                return Ok(vec![bytes::Bytes::from(resp)]);
-            }
-            _ => {}
+        let acl_rejected = match ap.config.mac_acl_mode {
+            1 => ap.config.mac_acl_list.contains(&src),
+            2 => !ap.config.mac_acl_list.contains(&src),
+            _ => false,
+        };
+        if acl_rejected {
+            info!("ApActor: ACL Reject {req_kind} {src} (mode={})", ap.config.mac_acl_mode);
+            let resp = self.build_assoc_resp(ap, src, 1, is_reassoc);
+            return Ok(vec![bytes::Bytes::from(resp)]);
         }
 
-        let msgs = vec![bytes::Bytes::from(self.build_assoc_resp(ap, src, 0))];
+        let msgs = vec![bytes::Bytes::from(self.build_assoc_resp(ap, src, 0, is_reassoc))];
 
         ap.wpa_sessions.remove(&src);
         ap.eap_sessions.remove(&src);
@@ -631,7 +721,7 @@ impl Ieee80211Manager {
             FrameControl::new(0x0050), // Mgmt(00), ProbeResp(0101) -> 0x0050
             src,
             beacon_interval,
-        );
+        )?;
 
         Ok(vec![bytes::Bytes::from(resp)])
     }
@@ -643,7 +733,9 @@ impl Ieee80211Manager {
         shared_keys: &SharedKeyStore,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let src = frame.get_source();
-        info!("ApActor: Received Deauth/Disassoc from {}", src);
+        let frame_kind =
+            if frame.stype() == management_subtype::DISASSOCIATION { "Disassoc" } else { "Deauth" };
+        info!("ApActor: Received {} from {}", frame_kind, src);
         ap.clear_station_state(&src);
         shared_keys.remove_station_for_bssid(&src, &ap.config.bssid);
         Ok(vec![])
@@ -883,7 +975,7 @@ mod tests {
             sequence_control: ap.next_seq_control(),
         };
         let mut raw_req = header.as_bytes().to_vec();
-        write_ie(&mut raw_req, tags::SSID, &[]);
+        write_ie_fixed(&mut raw_req, tags::SSID, &[]);
         let parsed_req = Ieee80211::decode(&raw_req).expect("probe request should decode");
 
         let r1 = manager
@@ -919,6 +1011,133 @@ mod tests {
         let has_ds_ie_5g =
             IeIterator::new(&beacon_5g[0][36..]).any(|ie| ie.id == tags::DS_PARAMETER_SET);
         assert!(!has_ds_ie_5g, "5 GHz channel 36 must omit DS_PARAMETER_SET IE");
+    }
+
+    fn assert_rate_ies(ies: &[u8], expected_supported: &[u8], expected_extended: Option<&[u8]>) {
+        let supported = IeIterator::new(ies)
+            .find(|ie| ie.id == tags::SUPPORTED_RATES)
+            .map(|ie| ie.body)
+            .expect("frame missing Tag 1 Supported Rates IE");
+        assert_eq!(supported, expected_supported);
+
+        let extended = IeIterator::new(ies)
+            .find(|ie| ie.id == tags::EXTENDED_SUPPORTED_RATES)
+            .map(|ie| ie.body);
+        assert_eq!(extended, expected_extended);
+    }
+
+    #[test]
+    fn test_beacon_rejects_oversized_ssid() {
+        let manager = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.config.ssid = "A".repeat(u8::MAX as usize + 1);
+        assert!(manager.generate_beacon(&mut ap, 100).is_err());
+    }
+
+    #[test]
+    fn test_country_ie_environment_bytes_and_invalid_inputs() {
+        let manager = Ieee80211Manager::new();
+        let cases: &[(&str, Option<&[u8]>)] = &[
+            ("US", Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            ("us", Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            ("USI", Some(&[b'U', b'S', b'I', 1, 13, 20])),
+            ("usi", Some(&[b'U', b'S', b'I', 1, 13, 20])),
+            ("USO", Some(&[b'U', b'S', b'O', 1, 13, 20])),
+            ("uso", Some(&[b'U', b'S', b'O', 1, 13, 20])),
+            ("US ", Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            ("USX", Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            ("00", Some(&[b'0', b'0', b' ', 1, 13, 20])),
+            ("U", None),
+            ("U!", None),
+            ("USIA", None),
+            ("\u{00e9}", None),
+        ];
+        for &(country_code, expected) in cases {
+            let mut ap = ApState::default();
+            ap.config.country_code = Some(country_code.to_string());
+            let beacon = manager.generate_beacon(&mut ap, 100).expect("beacon should build");
+            let country_ie = IeIterator::new(&beacon[0][36..])
+                .find(|ie| ie.id == tags::COUNTRY)
+                .map(|ie| ie.body);
+            assert_eq!(country_ie, expected, "country_code={country_code:?}");
+        }
+    }
+
+    #[test]
+    fn test_beacon_country_ie_subband_triplet_by_channel() {
+        let manager = Ieee80211Manager::new();
+        let cases: &[(u8, Option<&[u8]>)] = &[
+            (0, None),
+            (1, Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            (14, Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            (15, Some(&[b'U', b'S', b' ', 15, 1, 20])),
+            (36, Some(&[b'U', b'S', b' ', 36, 1, 20])),
+            (149, Some(&[b'U', b'S', b' ', 149, 1, 20])),
+            (200, Some(&[b'U', b'S', b' ', 200, 1, 20])),
+            (201, None),
+        ];
+        for &(channel, expected) in cases {
+            let mut ap = ApState::default();
+            ap.config.channel = channel;
+            ap.config.country_code = Some("US".to_string());
+            let beacon = manager.generate_beacon(&mut ap, 100).expect("beacon should build");
+            let country_ie = IeIterator::new(&beacon[0][36..])
+                .find(|ie| ie.id == tags::COUNTRY)
+                .map(|ie| ie.body);
+            assert_eq!(country_ie, expected, "channel={channel}");
+        }
+    }
+
+    #[test]
+    fn test_2ghz_beacon_rates_ies() {
+        const EXPECTED_SUPPORTED: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24];
+        const EXPECTED_EXTENDED: [u8; 4] = [0x30, 0x48, 0x60, 0x6C];
+
+        let manager = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.config.channel = 6;
+
+        let beacon = manager.generate_beacon(&mut ap, 100).expect("2.4 GHz beacon should build");
+        assert_rate_ies(&beacon[0][36..], &EXPECTED_SUPPORTED, Some(&EXPECTED_EXTENDED));
+    }
+
+    #[test]
+    fn test_2ghz_assoc_response_rates_ies() {
+        const EXPECTED_SUPPORTED: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24];
+        const EXPECTED_EXTENDED: [u8; 4] = [0x30, 0x48, 0x60, 0x6C];
+
+        let manager = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.config.channel = 6;
+        let sta_mac = netsim_packets::MacAddr { bytes: [0x02, 0x00, 0x00, 0x00, 0x01, 0x00] };
+
+        let resp = manager.build_assoc_resp(&mut ap, sta_mac, 0, false);
+        assert_rate_ies(&resp[30..], &EXPECTED_SUPPORTED, Some(&EXPECTED_EXTENDED));
+    }
+
+    #[test]
+    fn test_5ghz_beacon_rates_ies() {
+        const EXPECTED_SUPPORTED: [u8; 8] = [0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C];
+
+        let manager = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.config.channel = 36;
+
+        let beacon = manager.generate_beacon(&mut ap, 100).expect("5 GHz beacon should build");
+        assert_rate_ies(&beacon[0][36..], &EXPECTED_SUPPORTED, None);
+    }
+
+    #[test]
+    fn test_5ghz_assoc_response_rates_ies() {
+        const EXPECTED_SUPPORTED: [u8; 8] = [0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C];
+
+        let manager = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.config.channel = 36;
+        let sta_mac = netsim_packets::MacAddr { bytes: [0x02, 0x00, 0x00, 0x00, 0x01, 0x00] };
+
+        let resp = manager.build_assoc_resp(&mut ap, sta_mac, 0, false);
+        assert_rate_ies(&resp[30..], &EXPECTED_SUPPORTED, None);
     }
 
     struct NoopContext;
@@ -1111,5 +1330,72 @@ mod tests {
         assert!(out.is_empty());
         assert!(ap.eap_sessions.is_empty());
         assert!(keys.is_uplink_port_blocked(&sta, &bssid));
+    }
+
+    const FC_TO_DS_BIT: u16 = 0x0100;
+    const FC_FROM_DS_BIT: u16 = 0x0200;
+    const FTM_AP_BSSID: netsim_packets::MacAddr = crate::EXPECTED_DEFAULT_AP_BSSID;
+
+    fn handle_ftm_action_frame_count(
+        enabled: bool,
+        fc: u16,
+        addr1: netsim_packets::MacAddr,
+    ) -> Option<usize> {
+        const FTM_TRIGGER_START: u8 = 1;
+        const STA_MAC: netsim_packets::MacAddr =
+            netsim_packets::MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x55]);
+        let mut mgr = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.enabled = enabled;
+        let hdr = MacHeader3Addr::new(
+            FrameControl::new(fc),
+            0,
+            addr1,
+            STA_MAC,
+            ap.config.bssid,
+            netsim_packets::SequenceControl::new(0),
+        );
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START];
+        let raw = [hdr.as_bytes(), &body].concat();
+        let frame = Ieee80211::decode(&raw).expect("valid FTM action frame");
+        mgr.handle_action(&mut ap, &frame, &raw).map(|frames| frames.len())
+    }
+
+    #[test]
+    fn test_handle_action_ftm_unicast_enabled_ap_returns_two_frames() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        assert_eq!(handle_ftm_action_frame_count(true, fc, FTM_AP_BSSID), Some(2));
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_disabled_ap() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        assert_eq!(handle_ftm_action_frame_count(false, fc, FTM_AP_BSSID), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_broadcast_addr1() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        let broadcast = netsim_packets::MacAddr::new([0xFF; 6]);
+        assert_eq!(handle_ftm_action_frame_count(true, fc, broadcast), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_multicast_addr1() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        let multicast = netsim_packets::MacAddr::new([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]);
+        assert_eq!(handle_ftm_action_frame_count(true, fc, multicast), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_from_ds() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION | FC_FROM_DS_BIT;
+        assert_eq!(handle_ftm_action_frame_count(true, fc, FTM_AP_BSSID), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_to_ds() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION | FC_TO_DS_BIT;
+        assert_eq!(handle_ftm_action_frame_count(true, fc, FTM_AP_BSSID), None);
     }
 }

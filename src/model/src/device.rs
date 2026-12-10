@@ -249,14 +249,20 @@ pub(crate) mod api {
         }
     }
 
-    impl From<crate::chip::Chip> for DeviceChipCreate {
-        fn from(chip: crate::chip::Chip) -> Self {
-            DeviceChipCreate {
+    impl TryFrom<crate::chip::Chip> for DeviceChipCreate {
+        type Error = crate::chip_error::ChipError;
+
+        fn try_from(chip: crate::chip::Chip) -> Result<Self, Self::Error> {
+            let variant = match chip.variant {
+                Some(variant) => variant,
+                None => crate::chip::ChipVariant::try_from(chip.kind)?,
+            };
+            Ok(DeviceChipCreate {
                 name: chip.name,
                 manufacturer: chip.manufacturer,
                 product_name: chip.product_name,
-                chip: match chip.variant {
-                    Some(crate::chip::ChipVariant::Bluetooth(bt)) => match bt.mode {
+                chip: match variant {
+                    crate::chip::ChipVariant::Bluetooth(bt) => match bt.mode {
                         crate::chip::BluetoothMode::Beacon(beacon_params) => {
                             ChipCreateVariant::Beacon(beacon_params.ble_beacon)
                         }
@@ -266,18 +272,16 @@ pub(crate) mod api {
                             mode: bt.mode.clone(),
                         }),
                     },
-                    Some(crate::chip::ChipVariant::Wifi(_wifi)) => {
+                    crate::chip::ChipVariant::Wifi(_wifi) => {
                         ChipCreateVariant::Wifi(crate::chip::WifiCreate::default())
                     }
-                    Some(crate::chip::ChipVariant::Uwb(uwb)) => {
-                        ChipCreateVariant::Uwb(match uwb.mode {
-                            UwbMode::Device => UwbCreate::Device,
-                            UwbMode::Anchor => UwbCreate::Anchor {
-                                address: (!uwb.address.is_empty()).then_some(uwb.address),
-                            },
-                        })
-                    }
-                    Some(crate::chip::ChipVariant::Cell(cell)) => {
+                    crate::chip::ChipVariant::Uwb(uwb) => ChipCreateVariant::Uwb(match uwb.mode {
+                        UwbMode::Device => UwbCreate::Device,
+                        UwbMode::Anchor => UwbCreate::Anchor {
+                            address: (!uwb.address.is_empty()).then_some(uwb.address),
+                        },
+                    }),
+                    crate::chip::ChipVariant::Cell(cell) => {
                         ChipCreateVariant::Cell(crate::chip::CellCreate {
                             sim_type: cell.sim_type,
                             sim_profile: cell.sim_profile,
@@ -286,20 +290,19 @@ pub(crate) mod api {
                             network_configs: cell.network_configs,
                         })
                     }
-                    Some(crate::chip::ChipVariant::CellularData(_cell_data)) => {
+                    crate::chip::ChipVariant::CellularData(_cell_data) => {
                         ChipCreateVariant::CellularData(
                             crate::cellular_data::CellularDataCreate::default(),
                         )
                     }
-                    Some(crate::chip::ChipVariant::Ethernet(_eth)) => {
+                    crate::chip::ChipVariant::Ethernet(_eth) => {
                         ChipCreateVariant::Ethernet(crate::ethernet::EthernetCreate::default())
                     }
-                    Some(crate::chip::ChipVariant::Nfc(_nfc)) => {
+                    crate::chip::ChipVariant::Nfc(_nfc) => {
                         ChipCreateVariant::Nfc(NfcCreate::default())
                     }
-                    None => ChipCreateVariant::Beacon(crate::chip::BleBeacon::default()), /* Fallback */
                 },
-            }
+            })
         }
     }
 }
@@ -319,6 +322,47 @@ impl Device {
     pub fn adb_serial(&self) -> Option<&str> {
         self.device_info.as_ref().map(|info| info.adb_serial.as_str()).filter(|s| !s.is_empty())
     }
+}
+
+/// Error returned when selecting a single [`Device`] by display name or ADB serial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceMatchError {
+    NotFound,
+    AmbiguousName,
+    AmbiguousAdbSerial,
+}
+
+fn unique_device_match<'a>(
+    mut matches: impl Iterator<Item = &'a Device>,
+    ambiguous: DeviceMatchError,
+) -> Result<Option<&'a Device>, DeviceMatchError> {
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(ambiguous);
+    }
+    Ok(Some(first))
+}
+
+/// Resolves a unique device by exact display name, falling back to exact ADB serial.
+pub fn select_device_by_name_or_serial<'a>(
+    devices: &'a [Device],
+    selector: &str,
+) -> Result<&'a Device, DeviceMatchError> {
+    if let Some(device) = unique_device_match(
+        devices.iter().filter(|d| d.name == selector),
+        DeviceMatchError::AmbiguousName,
+    )? {
+        return Ok(device);
+    }
+    if let Some(device) = unique_device_match(
+        devices.iter().filter(|d| d.adb_serial() == Some(selector)),
+        DeviceMatchError::AmbiguousAdbSerial,
+    )? {
+        return Ok(device);
+    }
+    Err(DeviceMatchError::NotFound)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -830,7 +874,7 @@ mod tests {
             ..Default::default()
         };
 
-        let create = DeviceChipCreate::from(chip);
+        let create = DeviceChipCreate::try_from(chip).unwrap();
         let ChipCreateVariant::Cell(cell_create) = &create.chip else {
             panic!("expected CellCreate variant");
         };
@@ -841,6 +885,38 @@ mod tests {
             panic!("expected Cell variant");
         };
         assert_eq!(cell.phone_number.as_deref(), Some("15551234567"));
+    }
+
+    #[test]
+    fn test_device_chip_create_try_from_none_variant_uses_chip_kind() {
+        for kind in [
+            crate::chip::ChipKind::CELLULAR_DATA,
+            crate::chip::ChipKind::ETHERNET,
+            crate::chip::ChipKind::BLUETOOTH,
+            crate::chip::ChipKind::WIFI,
+            crate::chip::ChipKind::UWB,
+            crate::chip::ChipKind::CELLULAR,
+            crate::chip::ChipKind::NFC,
+        ] {
+            let chip = crate::chip::Chip { kind, variant: None, ..Default::default() };
+            let create = DeviceChipCreate::try_from(chip).unwrap();
+            assert_eq!(create.chip.kind(), kind);
+            let round_tripped = crate::chip::Chip::from(create);
+            assert_eq!(round_tripped.kind, kind);
+            assert!(round_tripped.variant.is_some());
+        }
+
+        let unspecified = crate::chip::Chip {
+            kind: crate::chip::ChipKind::UNSPECIFIED,
+            variant: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            DeviceChipCreate::try_from(unspecified),
+            Err(crate::chip_error::ChipError::UnsupportedChipKind(
+                crate::chip::ChipKind::UNSPECIFIED
+            ))
+        ));
     }
 
     #[test]
@@ -866,5 +942,70 @@ mod tests {
             });
             assert_eq!(info.adb_serial, expected, "kind={kind:?}, port={adb_port}");
         }
+    }
+
+    fn test_emulator(id: u32, name: &str, adb_serial: &str) -> Device {
+        Device {
+            id,
+            name: name.to_string(),
+            device_info: Some(DeviceInfo {
+                name: name.to_string(),
+                kind: EMULATOR_DEVICE_KIND.to_string(),
+                adb_serial: adb_serial.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_select_device_prefers_exact_name_over_adb_serial() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "emulator-5554", "emulator-5556"),
+        ];
+        assert_eq!(select_device_by_name_or_serial(&devices, "emulator-5554").unwrap().id, 2);
+    }
+
+    #[test]
+    fn test_select_device_falls_back_to_unique_adb_serial() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "Pixel_6", "emulator-5556"),
+        ];
+        assert_eq!(select_device_by_name_or_serial(&devices, "emulator-5556").unwrap().id, 2);
+    }
+
+    #[test]
+    fn test_select_device_rejects_ambiguous_name() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "Pixel_6", "emulator-5556"),
+        ];
+        assert_eq!(
+            select_device_by_name_or_serial(&devices, "Pixel_6"),
+            Err(DeviceMatchError::AmbiguousName)
+        );
+    }
+
+    #[test]
+    fn test_select_device_rejects_ambiguous_adb_serial() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "Pixel_7", "emulator-5554"),
+        ];
+        assert_eq!(
+            select_device_by_name_or_serial(&devices, "emulator-5554"),
+            Err(DeviceMatchError::AmbiguousAdbSerial)
+        );
+    }
+
+    #[test]
+    fn test_select_device_returns_not_found_for_unknown_selector() {
+        let devices = [test_emulator(1, "Pixel_6", "emulator-5554")];
+        assert_eq!(
+            select_device_by_name_or_serial(&devices, "no-such-device"),
+            Err(DeviceMatchError::NotFound)
+        );
     }
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::{ChipClient, ChipId};
+use netsim_model::{ChipClient, ChipError, ChipId, ChipUpdate};
 use wifi_actor::WifiClient;
 
 use crate::world::World;
@@ -299,4 +299,148 @@ async fn test_broken_sink_map_err_disconnect_removes_chip_without_panic() {
     world.then_sink_task_closed_without_delete_error(chip_id).await;
     world.then_device_is_notified_chip_removed(chip_id).await;
     world.then_chip_is_not_found(chip_id).await;
+}
+
+const VIF_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+const RANDOM_SCAN_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+const BARRIER_BEACON_FREQ_MHZ: u32 = 2412;
+
+/// Scenario: Valid ADD_MAC_ADDR and DEL_MAC_ADDR commands emit no TxInfoFrame or errors
+#[tokio::test]
+async fn test_hwsim_add_and_del_mac_addr_commands_record_no_errors() {
+    // Given an active Wi-Fi chip with baseline error stats captured
+    let mut world = World::with_error_stats().await;
+    let _chip_id = world.given_a_chip(1).await;
+    world.then_chip_receives_tx_nack(0).await;
+    world.when_global_stats_are_captured().await;
+
+    // When the guest sends ADD_MAC_ADDR and DEL_MAC_ADDR followed by a barrier frame
+    world.when_chip_sends_hwsim_add_mac_addr(0, VIF_MAC).await;
+    world.when_chip_sends_hwsim_add_mac_addr(0, RANDOM_SCAN_MAC).await;
+    world.when_chip_sends_hwsim_del_mac_addr(0, RANDOM_SCAN_MAC).await;
+    world.when_chip_sends_hwsim_del_mac_addr(0, VIF_MAC).await;
+    world.when_chip_sends_beacon(0, BARRIER_BEACON_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then no extra TxInfoFrame or error stats are recorded
+    world.then_global_client_errors_increased_by(0).await;
+    world.then_chip_has_no_pending_tx_info(0);
+    world.then_error_stats_are_empty();
+}
+
+/// Scenario: Malformed ADD_MAC_ADDR missing receiver MAC increments client errors
+#[tokio::test]
+async fn test_malformed_hwsim_add_mac_addr_records_client_error() {
+    // Given an active Wi-Fi chip with baseline error stats captured
+    let mut world = World::with_error_stats().await;
+    let _chip_id = world.given_a_chip(1).await;
+    world.then_chip_receives_tx_nack(0).await;
+    world.when_global_stats_are_captured().await;
+
+    // When the guest sends HWSIM_CMD_ADD_MAC_ADDR without HWSIM_ATTR_ADDR_RECEIVER
+    world.when_chip_sends_malformed_hwsim_add_mac_addr(0).await;
+    world.when_chip_sends_beacon(0, BARRIER_BEACON_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then no TxInfoFrame is emitted and client_errors plus StatsClientError increment by 1
+    world.then_global_client_errors_increased_by(1).await;
+    world.then_chip_has_no_pending_tx_info(0);
+    world.then_error_stats_equal(&[(wifi_actor::err::Code::StatsClientError as u32, 1)]);
+}
+
+/// Scenario: Updating a non-existent Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_update_missing_chip_returns_chip_not_found() {
+    // Given a World with no Wi-Fi chip matching the target ChipId
+    let world = World::new().await;
+    let missing_id = ChipId(99);
+
+    // When WifiClient::update is called for the missing ChipId
+    let err = world
+        .wifi_client
+        .update(missing_id, ChipUpdate { enabled: Some(true), ..Default::default() })
+        .await
+        .expect_err("updating a missing chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == missing_id),
+        "expected ChipNotFound({missing_id}), got {err:?}",
+    );
+}
+
+/// Scenario: Setting RF state on a non-existent Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_set_rf_state_missing_chip_returns_chip_not_found() {
+    // Given a World with no Wi-Fi chip matching the target ChipId
+    let world = World::new().await;
+    let missing_id = ChipId(99);
+
+    // When WifiClient::set_rf_state is called for the missing ChipId
+    let err = world
+        .wifi_client
+        .set_rf_state(missing_id, false)
+        .await
+        .expect_err("setting RF state on a missing chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == missing_id),
+        "expected ChipNotFound({missing_id}), got {err:?}",
+    );
+}
+
+/// Scenario: Deleting a non-existent Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_delete_missing_chip_returns_chip_not_found() {
+    // Given a World with no Wi-Fi chip matching the target ChipId
+    let world = World::new().await;
+    let missing_id = ChipId(99);
+
+    // When WifiClient::delete is called for the missing ChipId
+    let err =
+        world.wifi_client.delete(missing_id).await.expect_err("deleting a missing chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == missing_id),
+        "expected ChipNotFound({missing_id}), got {err:?}",
+    );
+}
+
+/// Scenario: Resetting a non-existent Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_reset_missing_chip_returns_chip_not_found() {
+    // Given a World with no Wi-Fi chip matching the target ChipId
+    let world = World::new().await;
+    let missing_id = ChipId(99);
+
+    // When WifiClient::reset is called for the missing ChipId
+    let err =
+        world.wifi_client.reset(missing_id).await.expect_err("resetting a missing chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == missing_id),
+        "expected ChipNotFound({missing_id}), got {err:?}",
+    );
+}
+
+/// Scenario: Resetting a deleted Wi-Fi chip returns typed ChipNotFound
+#[tokio::test]
+async fn test_reset_deleted_chip_returns_chip_not_found() {
+    // Given a World where a Wi-Fi chip was created and then deleted
+    let mut world = World::new().await;
+    let chip_id = ChipId(world.given_a_chip(1).await);
+    world.wifi_client.delete(chip_id).await.expect("deleting an existing chip must succeed");
+
+    // When WifiClient::reset is called for the deleted ChipId
+    let err =
+        world.wifi_client.reset(chip_id).await.expect_err("resetting a deleted chip must fail");
+
+    // Then the error preserves typed ChipError::ChipNotFound for that ChipId
+    assert!(
+        matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == chip_id),
+        "expected ChipNotFound({chip_id}), got {err:?}",
+    );
 }

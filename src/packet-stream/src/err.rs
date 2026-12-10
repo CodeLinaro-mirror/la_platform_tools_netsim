@@ -23,11 +23,11 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-#[cfg_attr(not(all(target_os = "linux", feature = "cuttlefish")), allow(dead_code))]
+#[cfg_attr(not(all(unix, feature = "cuttlefish")), allow(dead_code))]
 pub(crate) enum Code {
     // +0001..+1999: Config & Input (`+000..=+499`; `30_000` is reserved fallback)
     /// Invalid HCI H4 indicator byte triggered recovery; counted once per
-    /// `decode()` call that starts on an invalid byte.
+    /// continuous recovery episode until an HCI Reset resyncs the stream.
     H4InvalidType = 30001,
     /// `Streams` listener accept rejected a malformed `InitInfo` handshake or
     /// invalid configuration.
@@ -35,6 +35,10 @@ pub(crate) enum Code {
     /// `DualFdListener` skipped an endpoint with an unsupported chip kind or
     /// invalid configuration.
     DualFdInvalidConfig = 30003,
+    /// Invalid UCI packet header triggered recovery; counted once per
+    /// continuous recovery episode until `CORE_DEVICE_RESET_CMD` resyncs the
+    /// stream.
+    UciInvalidHeader = 30004,
 
     // +2000..+3999: OS & System I/O (`+000..=+499`)
     /// `Streams` listener `accept()` failed with an OS or socket I/O error.
@@ -63,6 +67,7 @@ mod tests {
         Code::H4InvalidType,
         Code::ListenerHandshakeInvalid,
         Code::DualFdInvalidConfig,
+        Code::UciInvalidHeader,
         Code::ListenerAcceptFailed,
         Code::StaticFdTransportCreateFailed,
         Code::DualFdAccept4Failed,
@@ -74,9 +79,10 @@ mod tests {
     // ALL_CODES so its range is checked.
     fn category_band(code: Code) -> RangeInclusive<u32> {
         match code {
-            Code::H4InvalidType | Code::ListenerHandshakeInvalid | Code::DualFdInvalidConfig => {
-                30_001..=31_999
-            }
+            Code::H4InvalidType
+            | Code::ListenerHandshakeInvalid
+            | Code::DualFdInvalidConfig
+            | Code::UciInvalidHeader => 30_001..=31_999,
             Code::ListenerAcceptFailed
             | Code::StaticFdTransportCreateFailed
             | Code::DualFdAccept4Failed

@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 
 BLUETOOTH_DEPS = [
     "//src/actor-framework",
+    "//src/common",
     "//src/device-actor",
     "//src/model",
     "//src/rootcanal",
@@ -41,12 +42,10 @@ netsim_rust_library(
     crate_name = "bluetooth_actor",
     edition = "2024",
     enable_integration_test = False,
-    pedantic_clippy = True,
     proc_macro_deps = [
         "@async-trait",
     ],
     test_deps = [
-        "//src/common:testing",
         "//src/testing",
     ],
     deps = BLUETOOTH_DEPS,

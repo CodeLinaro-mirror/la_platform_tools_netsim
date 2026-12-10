@@ -24,6 +24,7 @@ async-trait = "0.1"
 bytes = "1.0"
 capture-actor = { path = "../capture-actor" }
 cell-actor = { path = "../cell-actor" }
+common = { package = "netsim-common", path = "../common" }
 device-actor = { path = "../device-actor" }
 device-api = { path = "../device-api" }
 futures = "0.3"
@@ -56,5 +57,6 @@ wifi-actor = { path = "../wifi-actor" }
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
 capture-api = { path = "../capture-api" }
+common = { package = "netsim-common", path = "../common", features = ["testing"] }
 link-api = { path = "../link-api", features = ["testing"] }
 tempfile = "3"

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
 #![allow(unreachable_pub)]
 
 pub mod apdu;
@@ -51,7 +52,7 @@ pub use config::{
     SimIo, SimProfile,
 };
 pub use metrics::MetricsSnapshot;
-pub use misc_service::NitzTime;
+pub use misc_service::{NitzTime, parse_timezone};
 pub use modem::ModemEvent;
 pub use modem_network_simulator::{ModemNetworkSimulator, NetworkEvent, ScheduledEvent};
 pub use netsim_model::RegistrationStatus;
