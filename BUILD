@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_license//rules:license.bzl", "license")
 load("@rules_python//python:defs.bzl", "py_test")
+load("//src:defs.bzl", "cuttlefish_binary", "stripped_binaries")
 
 package(
     default_applicable_licenses = [":license"],
@@ -59,6 +62,7 @@ genrule(
 alias(
     name = "netsim_stripped",
     actual = "//src/cli:netsim_stripped",
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
@@ -67,9 +71,47 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+bool_flag(
+    name = "cuttlefish",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "cuttlefish_enabled",
+    flag_values = {":cuttlefish": "True"},
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "no_libslirp",
+    match_any = [
+        ":standalone",
+        ":cuttlefish_enabled",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Native config_setting (implicitly manual) so //:all on non-Linux hosts does
+# not alias @platforms//os:linux (opt-noconfig) and clear bazel-bin.
+config_setting(
+    name = "cuttlefish_linux",
+    constraint_values = ["@platforms//os:linux"],
+    flag_values = {":cuttlefish": "True"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "cuttlefish_macos",
+    constraint_values = ["@platforms//os:macos"],
+    flag_values = {":cuttlefish": "True"},
+    visibility = ["//visibility:public"],
+)
+
 alias(
     name = "netsim",
     actual = "//src/cli:netsim",
+    visibility = ["//visibility:public"],
 )
 
 alias(
@@ -80,6 +122,42 @@ alias(
 alias(
     name = "netsimd",
     actual = "//src/daemon:netsimd",
+)
+
+cuttlefish_binary(
+    name = "netsim_cuttlefish",
+    src = "//src/cli:netsim",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
+stripped_binaries(
+    name = "netsim_cuttlefish_stripped",
+    srcs = [":netsim_cuttlefish"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
+cuttlefish_binary(
+    name = "netsimd_cuttlefish",
+    src = "//src/daemon:netsimd",
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+stripped_binaries(
+    name = "netsimd_cuttlefish_stripped",
+    srcs = [":netsimd_cuttlefish"],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
 )
 
 platform(
@@ -126,4 +204,87 @@ py_test(
         "scripts/credential_helper.sh",
     ],
     main = "scripts/credential_helper_test.py",
+)
+
+# Manual so android-crates-io drift never blocks CI; a weekday monitor runs
+# scripts/crates_sync_test.py and alerts on _CRATES drift (b/593587695).
+py_test(
+    name = "crates_sync_test",
+    srcs = [
+        "scripts/crates_sync.py",
+        "scripts/crates_sync_test.py",
+    ],
+    data = ["//cargo:local_rust_crates.bzl"],
+    env_inherit = ["ANDROID_CRATES_IO_DIR"],
+    imports = ["scripts"],
+    local = True,
+    main = "scripts/crates_sync_test.py",
+    tags = [
+        "external",
+        "manual",
+    ],
+    target_compatible_with = select({
+        ":standalone": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+py_test(
+    name = "crates_sync_unit_test",
+    srcs = [
+        "scripts/crates_sync.py",
+        "scripts/crates_sync_unit_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/crates_sync_unit_test.py",
+)
+
+py_test(
+    name = "test_task_test",
+    srcs = [
+        "scripts/tasks/task.py",
+        "scripts/tasks/test_task.py",
+        "scripts/tasks/test_task_test.py",
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/tasks/test_task_test.py",
+)
+
+py_test(
+    name = "task_test",
+    srcs = [
+        "scripts/environment.py",
+        "scripts/tasks/install_emulator_task.py",
+        "scripts/tasks/run_pytest_task.py",
+        "scripts/tasks/task.py",
+        "scripts/tasks/task_test.py",
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/tasks/task_test.py",
+)
+
+py_test(
+    name = "utils_and_environment_test",
+    srcs = [
+        "scripts/environment.py",
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
+        "scripts/utils_and_environment_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/utils_and_environment_test.py",
+)
+
+py_test(
+    name = "wifi_rx_bench_test",
+    srcs = [
+        "scripts/wifi_rx_bench.py",
+        "scripts/wifi_rx_bench_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/wifi_rx_bench_test.py",
 )

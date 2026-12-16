@@ -15,6 +15,7 @@
 use std::{io, net::SocketAddr};
 
 use bytes::Bytes;
+use common::util::bluetooth_mac::UNNAMED_HCI_SOCKET_DEVICE_PREFIX;
 use device_actor::DeviceClient;
 use device_api::{DeviceAddChip, DeviceConfig};
 use futures::{StreamExt, sink};
@@ -87,7 +88,7 @@ async fn handle_hci_client(stream: TcpStream, addr: SocketAddr, device_client: D
     let (sink_tx, mut sink_rx) = mpsc::channel::<Bytes>(CHANNEL_BUFFER_CAPACITY);
 
     tokio::spawn(async move {
-        let mut framed = FramedRead::new(socket_rx, H4Codec);
+        let mut framed = FramedRead::new(socket_rx, H4Codec::default());
         while let Some(packet_result) = framed.next().await {
             match packet_result {
                 Ok(packet) => {
@@ -117,7 +118,7 @@ async fn handle_hci_client(stream: TcpStream, addr: SocketAddr, device_client: D
         }
     });
 
-    let name = format!("socket-{addr}");
+    let name = format!("{UNNAMED_HCI_SOCKET_DEVICE_PREFIX}{addr}");
     let packet_stream: PacketStream = Box::new(ReceiverStream::new(stream_rx));
     let packet_sink: PacketSink =
         Box::pin(sink::unfold(sink_tx, |tx: mpsc::Sender<Bytes>, item: Bytes| async move {

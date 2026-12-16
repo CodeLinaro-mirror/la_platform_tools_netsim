@@ -24,8 +24,6 @@ build --host_platform='@host_platform//:host'
 # Standalone / GitHub checkout configuration
 common:standalone --ignore_dev_dependency
 common:standalone --lockfile_mode=off
-# BCR yanked 1.34.6 (archive had 1.34.5 sources lacking CVE-2025-62408 fix), which MODULE.bazel still pins.
-common:standalone --allow_yanked_versions=c-ares@1.34.6
 common:standalone --define=standalone=true
 common:standalone --repo_env=NETSIM_STANDALONE=1
 common:standalone --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
@@ -164,6 +162,9 @@ build:windows --workspace_status_command="../../prebuilts/python/windows-x86/pyt
 
 common:standalone_windows --config=standalone
 common:standalone_windows --repo_env=BAZEL_LLVM="C:/Program Files/LLVM"
+# Windows tar restore in setup-bazel breaks symlinks (e.g. cxx-1.0.175
+# gen/cmd/src/gen -> ../../src) inside Bazel 9's {--repository_cache}/contents.
+common:standalone_windows --repo_contents_cache=
 build:standalone_windows --cxxopt=/std:c++20 --host_cxxopt=/std:c++20
 # clang-cl ignores build:standalone's GNU-style -std=c++20.
 build:standalone_windows --copt=-Wno-unknown-argument --host_copt=-Wno-unknown-argument

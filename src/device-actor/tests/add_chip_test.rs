@@ -423,3 +423,277 @@ async fn test_named_stream_chip_coexists_with_different_kind_same_name_stream_ch
     world.then_device_has_chip(dev_id, cell_id, SHARED_NAME, ChipKind::CELLULAR).await;
     world.then_coexists(dev_id, cell_id, SHARED_NAME, ChipKind::WIFI).await;
 }
+
+/// Scenario: CELLULAR_DATA or ETHERNET arriving first creates that chip kind (not a BLE beacon)
+/// with a populated variant, so a subsequent Bluetooth chip can be patched without a chip name
+/// (b/585464987).
+#[tokio::test]
+async fn test_cellular_data_and_ethernet_first_chip_preserve_kind_and_allow_unnamed_bt_patch() {
+    for (first_kind, guid, dev_name) in [
+        (ChipKind::CELLULAR_DATA, "guid-cellular-data-first", "emu-cold-boot-cell"),
+        (ChipKind::ETHERNET, "guid-ethernet-first", "emu-cold-boot-eth"),
+    ] {
+        let mut first_mock = MockChipClient::new();
+        first_mock.expect_create().times(1).returning(move |_, params| {
+            assert_eq!(params.chip.kind, first_kind);
+            assert!(
+                matches!(
+                    (first_kind, &params.chip.variant),
+                    (ChipKind::CELLULAR_DATA, Some(netsim_model::ChipVariant::CellularData(_)))
+                        | (ChipKind::ETHERNET, Some(netsim_model::ChipVariant::Ethernet(_)))
+                ),
+                "expected populated variant for {first_kind:?}, got {:?}",
+                params.chip.variant
+            );
+            Ok(())
+        });
+        first_mock.expect_read().returning(move |id| {
+            Ok(netsim_model::Chip {
+                id: id.0,
+                kind: first_kind,
+                variant: Some(netsim_model::ChipVariant::try_from(first_kind).unwrap()),
+                ..Default::default()
+            })
+        });
+        first_mock.expect_read_statistics().returning(|| Ok(Box::from(Vec::new())));
+
+        let mut bt_mock = MockChipClient::new();
+        bt_mock.expect_create().times(1).returning(|_, params| {
+            assert_eq!(params.chip.kind, ChipKind::BLUETOOTH);
+            Ok(())
+        });
+        bt_mock.expect_read().returning(|id| {
+            Ok(netsim_model::Chip {
+                id: id.0,
+                kind: ChipKind::BLUETOOTH,
+                variant: Some(netsim_model::ChipVariant::try_from(ChipKind::BLUETOOTH).unwrap()),
+                ..Default::default()
+            })
+        });
+        bt_mock.expect_update().times(1).returning(|_, _| Ok(netsim_model::Chip::default()));
+        bt_mock.expect_read_statistics().returning(|| Ok(Box::from(Vec::new())));
+
+        let mut chip_clients: HashMap<ChipKind, Box<dyn netsim_model::ChipClient>> = HashMap::new();
+        chip_clients.insert(first_kind, Box::new(first_mock));
+        chip_clients.insert(ChipKind::BLUETOOTH, Box::new(bt_mock));
+
+        let mut link_mock = link_api::MockLinkClient::new();
+        link_mock.expect_notify_chip_added().returning(|_, _| Ok(()));
+
+        let world = World::with_clients(chip_clients, link_mock).await;
+
+        // When CELLULAR_DATA/ETHERNET (even with variant: None) arrives first and creates the device
+        let dev_id = world
+            .client
+            .add_chip(device_api::DeviceAddChip {
+                device_guid: guid.to_string(),
+                device_config: device_api::DeviceConfig {
+                    name: dev_name.to_string(),
+                    visible: true,
+                    ..Default::default()
+                },
+                chip: netsim_model::Chip { kind: first_kind, variant: None, ..Default::default() },
+                packet_stream: None,
+                packet_sink: None,
+            })
+            .await
+            .unwrap();
+
+        // Then the device has that chip kind, not a fallback BLUETOOTH beacon
+        let device = world.client.get(dev_id).await.unwrap().unwrap();
+        assert_eq!(device.chips.len(), 1);
+        assert_eq!(device.chips[0].kind, first_kind);
+
+        // When the real Bluetooth controller attaches afterwards on the same device
+        let bt_dev_id = world
+            .client
+            .add_chip(device_api::DeviceAddChip {
+                device_guid: guid.to_string(),
+                device_config: device_api::DeviceConfig {
+                    name: dev_name.to_string(),
+                    visible: true,
+                    ..Default::default()
+                },
+                chip: netsim_model::Chip {
+                    kind: ChipKind::BLUETOOTH,
+                    variant: Some(
+                        netsim_model::ChipVariant::try_from(ChipKind::BLUETOOTH).unwrap(),
+                    ),
+                    ..Default::default()
+                },
+                packet_stream: None,
+                packet_sink: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dev_id, bt_dev_id);
+
+        // Then patching the Bluetooth chip without a chip name succeeds (no AmbiguousEmptyMatch)
+        let update = device_api::DeviceUpdate {
+            chips: Some(vec![netsim_model::ChipUpdate {
+                kind: Some(ChipKind::BLUETOOTH),
+                variant: Some(netsim_model::ChipVariantUpdate::Bluetooth(
+                    netsim_model::BluetoothUpdate {
+                        low_energy: netsim_model::RadioUpdate { state: Some(false) },
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        world.client.update(dev_id, update).await.unwrap();
+    }
+}
+
+/// Scenario: First chip with ChipKind::UNSPECIFIED and variant: None is rejected rather than
+/// falling back to a BLE beacon.
+#[tokio::test]
+async fn test_unspecified_first_chip_with_none_variant_returns_unsupported() {
+    let chip_clients: HashMap<ChipKind, Box<dyn netsim_model::ChipClient>> = HashMap::new();
+    let link_mock = link_api::MockLinkClient::new();
+    let world = World::with_clients(chip_clients, link_mock).await;
+
+    let err = world
+        .client
+        .add_chip(device_api::DeviceAddChip {
+            device_guid: "guid-unspecified".to_string(),
+            device_config: device_api::DeviceConfig {
+                name: "emu-bad-chip".to_string(),
+                visible: true,
+                ..Default::default()
+            },
+            chip: netsim_model::Chip {
+                kind: ChipKind::UNSPECIFIED,
+                variant: None,
+                ..Default::default()
+            },
+            packet_stream: None,
+            packet_sink: None,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            device_actor::DeviceError::downcast_from(&err),
+            Some(device_actor::DeviceError::ChipKindNotSupported(_))
+        ),
+        "expected ChipKindNotSupported, got {err:?}"
+    );
+}
+
+/// Scenario: Emulator chip registration propagates adb_serial into capture creation
+#[tokio::test]
+async fn test_add_chip_propagates_emulator_adb_serial_to_capture() {
+    // Given a running Device Actor connected to a recording capture client
+    let capture_sender = std::sync::Arc::new(capture_api::RecordingCaptureSender::new());
+    let world = World::new_with_capture(capture_sender.clone()).await;
+
+    // When two Pixel_6 emulators connect with distinct ADB serials
+    let _first_id = world
+        .given_emulator_device("guid-1", "Pixel_6", "emulator-5554", "00:00:00:00:00:01")
+        .await;
+    let _second_id = world
+        .given_emulator_device("guid-2", "Pixel_6", "emulator-5556", "00:00:00:00:00:02")
+        .await;
+
+    // Then each capture creation request carries its emulator's display name and ADB serial
+    let created = capture_sender.created_captures();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].1.device_name, "Pixel_6");
+    assert_eq!(created[0].1.adb_serial, "emulator-5554");
+    assert_eq!(created[1].1.device_name, "Pixel_6");
+    assert_eq!(created[1].1.adb_serial, "emulator-5556");
+}
+
+fn bt_addr(dev: &netsim_model::Device) -> &str {
+    let Some(netsim_model::ChipVariant::Bluetooth(bt)) = &dev.chips[0].variant else {
+        panic!("expected Bluetooth chip variant");
+    };
+    &bt.address
+}
+
+// Scenario: NotifyChipAddress updates Bluetooth MAC without echoing an Update to the chip actor
+#[tokio::test]
+async fn test_notify_chip_address_updates_bluetooth_mac_without_chip_update() {
+    // Given a running DeviceActor with a Bluetooth device chip initially having an empty address
+    let world = World::new().await;
+    let id = world.given_emulator_device("guid-bt-1", "Pixel_9", "emulator-5554", "").await;
+    let cid = netsim_model::ChipId(world.client.get(id).await.unwrap().unwrap().chips[0].id);
+    // When BluetoothActor sends a NotifyChipAddress back-update
+    world.client.notify_chip_address(id, cid, "BB:BB:BB:00:00:01".into()).await.unwrap();
+    // Then DeviceActor stores the assigned MAC without bouncing an Update back to the chip actor
+    assert_eq!(bt_addr(&world.client.get(id).await.unwrap().unwrap()), "BB:BB:BB:00:00:01");
+    world.then_chips_received_updates(&[]);
+}
+
+// Scenario: NotifyChipAddress returns DeviceNotFound for an unknown device ID
+#[tokio::test]
+async fn test_notify_chip_address_unknown_device_returns_device_not_found() {
+    // Given a running DeviceActor with no device matching DeviceId(999)
+    let world = World::new().await;
+    // When NotifyChipAddress targets an unknown device ID
+    let (d, c, a) =
+        (device_api::DeviceId(999), netsim_model::ChipId(1), "BB:BB:BB:00:00:02".into());
+    let err = world.client.notify_chip_address(d, c, a).await.unwrap_err();
+    // Then DeviceActor returns DeviceNotFound
+    let dev_err = device_actor::DeviceError::downcast_from(&err);
+    assert!(matches!(dev_err, Some(device_actor::DeviceError::DeviceNotFound(_))));
+}
+
+// Scenario: GetRadioStats refreshes a Bluetooth device chip's address from chip_client.read
+#[tokio::test]
+async fn test_get_radio_stats_refreshes_bluetooth_device_address() {
+    // Given a Bluetooth device chip whose chip actor assigned a MAC before NotifyChipAddress runs
+    let world = World::new().await;
+    let id = world.given_emulator_device("guid-bt-2", "Pixel_9", "emulator-5556", "").await;
+    let cid = netsim_model::ChipId(world.client.get(id).await.unwrap().unwrap().chips[0].id);
+    {
+        let mut chips = world.mock_chips.lock().unwrap();
+        let Some(netsim_model::ChipVariant::Bluetooth(bt)) =
+            chips.get_mut(&cid).and_then(|c| c.variant.as_mut())
+        else {
+            panic!("expected Bluetooth chip in mock_chips");
+        };
+        bt.address = "BB:BB:BB:00:00:07".into();
+    }
+    // When GetRadioStats runs (as performed by ListDevices)
+    world.client.get_radio_stats().await.unwrap();
+    // Then DeviceActor reflects the assigned MAC from BluetoothActor
+    assert_eq!(bt_addr(&world.client.get(id).await.unwrap().unwrap()), "BB:BB:BB:00:00:07");
+}
+
+// Scenario: NotifyChipAddress ignores an empty address and preserves the chip's MAC
+#[tokio::test]
+async fn test_notify_chip_address_ignores_empty_address() {
+    // Given a Bluetooth device chip with an assigned MAC
+    let world = World::new().await;
+    let dev_id = world.given_emulator_device("guid-bt-3", "Pixel_9", "emulator-5558", "").await;
+    let dev_cid =
+        netsim_model::ChipId(world.client.get(dev_id).await.unwrap().unwrap().chips[0].id);
+    world.client.notify_chip_address(dev_id, dev_cid, "BB:BB:BB:00:00:09".into()).await.unwrap();
+    // When NotifyChipAddress sends an empty address
+    world.client.notify_chip_address(dev_id, dev_cid, String::new()).await.unwrap();
+    // Then the device chip retains its assigned MAC
+    assert_eq!(bt_addr(&world.client.get(dev_id).await.unwrap().unwrap()), "BB:BB:BB:00:00:09");
+}
+
+// Scenario: NotifyChipAddress ignores a BLE beacon chip
+#[tokio::test]
+async fn test_notify_chip_address_ignores_ble_beacon_chip() {
+    // Given a BLE beacon chip with its initial MAC
+    let world = World::new().await;
+    let beacon_id = world.when_create_device("beacon-1").await;
+    let beacon_cid =
+        netsim_model::ChipId(world.client.get(beacon_id).await.unwrap().unwrap().chips[0].id);
+    let beacon_addr = bt_addr(&world.client.get(beacon_id).await.unwrap().unwrap()).to_string();
+    // When NotifyChipAddress sends a MAC update targeting the beacon chip
+    world
+        .client
+        .notify_chip_address(beacon_id, beacon_cid, "BB:BB:BB:00:00:0A".into())
+        .await
+        .unwrap();
+    // Then the beacon chip's address is unchanged
+    assert_eq!(bt_addr(&world.client.get(beacon_id).await.unwrap().unwrap()), beacon_addr);
+}

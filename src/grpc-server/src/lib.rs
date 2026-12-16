@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
+
 pub(crate) mod frontend;
 
 pub(crate) mod access_point;
 pub(crate) mod ble_service;
 pub mod casimir;
 pub(crate) mod cell;
+mod err;
 pub(crate) mod frontend_converter;
 pub mod nfc;
 pub(crate) mod packet_stream_converter;
@@ -28,4 +31,4 @@ pub(crate) mod packet_streamer;
 pub(crate) mod server;
 
 pub use packet_streamer::{ChannelTransportListener, PacketStreamerService};
-pub use server::start;
+pub use server::{start, start_ephemeral_loopback_server};

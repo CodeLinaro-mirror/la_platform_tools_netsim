@@ -24,7 +24,7 @@ load("@rules_cc//cc:action_names.bzl", "ACTION_NAMES")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy", "rust_common", "rust_doc", "rust_doc_test", "rust_library", "rust_test")
 
-NETSIM_RUSTC_FLAGS = ["-Dwarnings", "-Dunused_crate_dependencies", "-Dunreachable_pub"]
+NETSIM_RUSTC_FLAGS = ["-Dwarnings", "-Dunused_crate_dependencies"]
 NETSIM_CLIPPY_LINTS = {
     # Async / Concurrency
     "await_holding_lock": "deny",
@@ -62,26 +62,7 @@ NETSIM_CLIPPY_LINTS = {
     "unreachable": "deny",
     "unwrap_in_result": "deny",
     "unwrap_used": "deny",
-}
-
-NETSIM_TEST_CLIPPY_ALLOWS = {
-    "cast_possible_wrap": "allow",
-    "field_reassign_with_default": "allow",
-    "indexing_slicing": "allow",
-    "module_inception": "allow",
-    "panic": "allow",
-    "panic_in_result_fn": "allow",
-    "print_stderr": "allow",
-    "print_stdout": "allow",
-    "todo": "allow",
-    "unimplemented": "allow",
-    "unreachable": "allow",
-    "unused_async": "allow",
-    "unwrap_in_result": "allow",
-    "unwrap_used": "allow",
-}
-
-NETSIM_PEDANTIC_CLIPPY_LINTS = {
+    # Pedantic
     "checked_conversions": "warn",
     "collapsible_else_if": "warn",
     "comparison_chain": "warn",
@@ -164,6 +145,23 @@ NETSIM_PEDANTIC_CLIPPY_LINTS = {
     "match_bool": "warn",
 }
 
+NETSIM_TEST_CLIPPY_ALLOWS = {
+    "cast_possible_wrap": "allow",
+    "field_reassign_with_default": "allow",
+    "indexing_slicing": "allow",
+    "module_inception": "allow",
+    "panic": "allow",
+    "panic_in_result_fn": "allow",
+    "print_stderr": "allow",
+    "print_stdout": "allow",
+    "todo": "allow",
+    "unimplemented": "allow",
+    "unreachable": "allow",
+    "unused_async": "allow",
+    "unwrap_in_result": "allow",
+    "unwrap_used": "allow",
+}
+
 # Unfortunately, we can't use the rules_rust version because netsim is in external/.
 def _netsim_rustfmt_test_impl(ctx):
     toolchain = ctx.toolchains["@rules_rust//rust:toolchain_type"]
@@ -235,6 +233,7 @@ def netsim_rust_library(
         select_testing_deps = None,
         testing_deps = [],
         test_deps = [],
+        select_test_deps = [],
         proc_macro_test_deps = [],
         crate_features = [],
         # Feature Flags (Default to True for safety)
@@ -244,7 +243,6 @@ def netsim_rust_library(
         enable_integration_test = True,
         enable_doc = True,
         enable_doc_test = True,
-        pedantic_clippy = False,
         test_args = [],
         integration_test_args = [],
         **kwargs):
@@ -267,6 +265,7 @@ def netsim_rust_library(
         select_testing_deps: The part of testing_deps that uses select(). Defaults to select_deps.
         testing_deps: Dependencies for the "testing" feature.
         test_deps: Dependencies for the unit test and integration test targets.
+        select_test_deps: The part of test_deps that uses select().
         proc_macro_test_deps: Proc-macro dependencies for the unit test and integration test targets.
         crate_features: the crate features
         enable_clippy: Whether to enable clippy checks.
@@ -275,22 +274,16 @@ def netsim_rust_library(
         enable_integration_test: Whether to generate an integration test target if files exist.
         enable_doc: Whether to generate documentation.
         enable_doc_test: Whether to generate a doc test target.
-        pedantic_clippy: Whether to enable NETSIM_PEDANTIC_CLIPPY_LINTS.
         test_args: Command-line arguments passed to the unit test binary.
         integration_test_args: Command-line arguments passed to the integration test binary.
         **kwargs: Additional arguments passed to rust_library.
     """
 
-    if pedantic_clippy:
-        prod_lint_config = Label("//src:pedantic_clippy_lint_config")
-        test_lint_cfg = Label("//src:pedantic_test_clippy_lint_config")
-    else:
-        prod_lint_config = Label("//src:clippy_lint_config")
-        test_lint_cfg = Label("//src:test_clippy_lint_config")
-
-    default_lint_config = test_lint_cfg if kwargs.get("testonly", False) else prod_lint_config
+    default_lint_config = (
+        Label("//src:test_clippy_lint_config") if kwargs.get("testonly", False) else Label("//src:clippy_lint_config")
+    )
     lint_config = kwargs.pop("lint_config", default_lint_config if enable_clippy else None)
-    test_lint_config = test_lint_cfg if enable_clippy else None
+    test_lint_config = Label("//src:test_clippy_lint_config") if enable_clippy else None
 
     # 1. The Main Library (Always created)
     rustc_flags = NETSIM_RUSTC_FLAGS + kwargs.pop("rustc_flags", [])
@@ -330,8 +323,8 @@ def netsim_rust_library(
     # 3. Automatic Unit Test
     if enable_unit_test:
         # There can be integ test deps that are not used in unit tests,
-        # so disable unused_crate_dependencies and unreachable_pub.
-        test_flags = [f for f in rustc_flags if f not in ["-Dunused_crate_dependencies", "-Dunreachable_pub"]]
+        # so disable unused_crate_dependencies.
+        test_flags = [f for f in rustc_flags if f != "-Dunused_crate_dependencies"]
 
         rust_test(
             name = "test",
@@ -343,7 +336,7 @@ def netsim_rust_library(
             aliases = kwargs.get("aliases", {}),
             rustc_flags = test_flags,
             lint_config = test_lint_config,
-            deps = testing_deps + select_testing_deps + test_deps,
+            deps = testing_deps + select_testing_deps + test_deps + select_test_deps,
             proc_macro_deps = kwargs.get("proc_macro_deps", []) + proc_macro_test_deps,
             edition = kwargs.get("edition", "2021"),
             env = kwargs.get("env", {}),
@@ -363,8 +356,8 @@ def netsim_rust_library(
 
     if has_integration_test:
         # Integration tests receive all library dependencies for convenience,
-        # so disable unused_crate_dependencies and unreachable_pub.
-        test_flags = [f for f in rustc_flags if f not in ["-Dunused_crate_dependencies", "-Dunreachable_pub"]]
+        # so disable unused_crate_dependencies.
+        test_flags = [f for f in rustc_flags if f != "-Dunused_crate_dependencies"]
 
         # If there's a mod.rs, it's typically the root.
         # Else it's likely a single-file setup.
@@ -389,7 +382,7 @@ def netsim_rust_library(
             rustc_flags = test_flags,
             lint_config = test_lint_config,
             compile_data = kwargs.get("compile_data", []),
-            deps = [":testing"] + testing_deps + select_testing_deps + test_deps,
+            deps = [":testing"] + testing_deps + select_testing_deps + test_deps + select_test_deps,
             proc_macro_deps = kwargs.get("proc_macro_deps", []) + proc_macro_test_deps,
             edition = kwargs.get("edition", "2021"),
             env = kwargs.get("env", {}),
@@ -448,7 +441,6 @@ def netsim_rust_binary(
         # Feature Flags (Default to True for safety)
         enable_clippy = True,
         enable_rustfmt = True,
-        pedantic_clippy = False,
         **kwargs):
     """
     Defines a Netsim Rust binary with standard targets.
@@ -465,18 +457,12 @@ def netsim_rust_binary(
         crate_features: the crate features
         enable_clippy: Whether to enable clippy checks.
         enable_rustfmt: Whether to enable rustfmt checks.
-        pedantic_clippy: Whether to enable NETSIM_PEDANTIC_CLIPPY_LINTS.
         **kwargs: Additional arguments passed to rust_binary.
     """
 
-    if pedantic_clippy:
-        prod_lint_config = Label("//src:pedantic_clippy_lint_config")
-        test_lint_cfg = Label("//src:pedantic_test_clippy_lint_config")
-    else:
-        prod_lint_config = Label("//src:clippy_lint_config")
-        test_lint_cfg = Label("//src:test_clippy_lint_config")
-
-    default_lint_config = test_lint_cfg if kwargs.get("testonly", False) else prod_lint_config
+    default_lint_config = (
+        Label("//src:test_clippy_lint_config") if kwargs.get("testonly", False) else Label("//src:clippy_lint_config")
+    )
     lint_config = kwargs.pop("lint_config", default_lint_config if enable_clippy else None)
 
     # 1. The Main Binary
@@ -572,4 +558,45 @@ stripped_binaries = rule(
     },
     fragments = ["cpp"],
     toolchains = ["@bazel_tools//tools/cpp:toolchain_type"],
+)
+
+def _cuttlefish_transition_impl(_settings, _attr):
+    return {"//:cuttlefish": True}
+
+_cuttlefish_transition = transition(
+    implementation = _cuttlefish_transition_impl,
+    inputs = [],
+    outputs = ["//:cuttlefish"],
+)
+
+def _cuttlefish_binary_impl(ctx):
+    src = ctx.attr.src[0]
+    exe = src[DefaultInfo].files_to_run.executable
+    ext = "." + exe.extension if exe.extension else ""
+    out = ctx.actions.declare_file(ctx.attr.name + ext)
+    ctx.actions.symlink(
+        output = out,
+        target_file = exe,
+        is_executable = True,
+    )
+    return [
+        DefaultInfo(
+            files = depset([out]),
+            executable = out,
+            runfiles = src[DefaultInfo].default_runfiles,
+        ),
+    ]
+
+cuttlefish_binary = rule(
+    doc = """Rebuilds an executable target with //:cuttlefish enabled.""",
+    implementation = _cuttlefish_binary_impl,
+    attrs = {
+        "src": attr.label(
+            doc = "The executable target to build with the cuttlefish feature enabled.",
+            mandatory = True,
+            executable = True,
+            cfg = _cuttlefish_transition,
+        ),
+    },
+    executable = True,
 )

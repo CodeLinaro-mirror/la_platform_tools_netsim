@@ -50,9 +50,12 @@ DAEMON_SRCS = [
 netsim_rust_library(
     name = "daemon-lib",
     srcs = DAEMON_SRCS,
+    crate_features = select({
+        "//:cuttlefish_enabled": ["cuttlefish"],
+        "//conditions:default": [],
+    }),
     crate_name = "daemon",
     edition = "2024",
-    pedantic_clippy = True,
     proc_macro_deps = [],
     rustc_env = {
         "NETSIM_VERSION_SUFFIX": "{STABLE_NETSIM_VERSION_SUFFIX}",
@@ -60,11 +63,32 @@ netsim_rust_library(
     select_deps = select({
         "@bazel_tools//src/conditions:windows": ["@winapi-util"],
         "//conditions:default": [],
+    }) + select({
+        "//:cuttlefish_enabled": [
+            "//src/rootcanal-server",
+            "@bytes",
+            "@tokio-util",
+        ],
+        "//conditions:default": [],
+    }),
+    select_test_deps = select({
+        "//:cuttlefish_enabled": [],
+        "//conditions:default": ["@bytes"],
+    }),
+    select_testing_deps = select({
+        "@bazel_tools//src/conditions:windows": ["@winapi-util"],
+        "//conditions:default": [],
+    }) + select({
+        "//:cuttlefish_enabled": [
+            "//src/rootcanal-server:testing",
+            "@bytes",
+            "@tokio-util",
+        ],
+        "//conditions:default": [],
     }),
     stamp = 1,
     test_deps = [
         "//proto",
-        "@bytes",
         "@rand",
         "@regex",
         "@tempfile",
@@ -103,13 +127,21 @@ netsim_rust_library(
 netsim_rust_binary(
     name = "netsimd",
     srcs = ["src/main.rs"],
+    crate_features = select({
+        "//:cuttlefish_enabled": ["cuttlefish"],
+        "//conditions:default": [],
+    }),
     edition = "2024",
-    pedantic_clippy = True,
     rustc_flags = [
         "-C",
         "link-arg=-lc",
         "-Cforce-frame-pointers=yes",
     ],
+    select_deps = select({
+        "//:cuttlefish_linux": ["@command-fds"],
+        "//:cuttlefish_macos": ["@command-fds"],
+        "//conditions:default": [],
+    }),
     tags = ["no-sandbox"],
     deps = [
         ":daemon-lib",
